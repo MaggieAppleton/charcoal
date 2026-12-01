@@ -55,6 +55,8 @@ function matchesRequest(data:MetaphorData,payload:MetaphorRequestPayload) {
 // independently, so a completion can update the card without making it visible.
 type DetachedCard = {mark:BoardMark}
 const detachedCards=new WeakMap<BoardSession,Map<string,DetachedCard>>()
+type ActiveRequest = {id:string;stopRequested:boolean;stopping:boolean}
+const activeRequests=new WeakMap<BoardSession,Map<string,ActiveRequest>>()
 
 export function metaphorActions(session:BoardSession, placement:()=>Placement|undefined) {
   const {record,redoMarks}=session.history
@@ -63,6 +65,9 @@ export function metaphorActions(session:BoardSession, placement:()=>Placement|un
   let detached=detachedCards.get(session)
   if(!detached)detachedCards.set(session,detached=new Map())
   const removed=detached
+  let requests=activeRequests.get(session)
+  if(!requests)activeRequests.set(session,requests=new Map())
+  const active=requests
 
   function detach(mark:BoardMark) {
     const entry={mark}
@@ -83,11 +88,13 @@ export function metaphorActions(session:BoardSession, placement:()=>Placement|un
   function obstacles(fallback?:Placement) {
     const {workspace:w,boot:{runs,assets},submissions}=snapshot()
     const positions=candidatePositions(runs,assets,w.positions)
+    const assetIds=new Set(assets.map(asset=>asset.id))
     const deleted=new Set(w.deletedImageIds)
     return [
       ...(placement()??fallback)?.obstacles??[],
-      ...Object.entries(positions).flatMap(([id,rect])=>deleted.has(id)?[]:[rect]),
-      ...submissions.filter(job=>job.status==='pending').map(job=>job.rect),
+      ...Object.entries(positions).flatMap(([id,rect])=>assetIds.has(id)&&!deleted.has(id)?[rect]:[]),
+      ...submissions.filter(job=>job.status==='pending').map(job=>w.positions[job.id]??job.rect),
+      ...runs.filter(run=>run.status==='pending'&&!run.candidates.length).map(run=>w.positions[run.id]??run.rect),
       ...w.annotations.map(markRect),
     ]
   }
@@ -133,6 +140,7 @@ export function metaphorActions(session:BoardSession, placement:()=>Placement|un
     if(session.projectOpening()||metaphorStatus[id]?.busy)return
     const data=w.annotations.find(mark=>mark.id===id)?.metaphor
     if(!data?.context.trim())return
+    const startPlacement=placement()
     const refining=data.kind==='option'
     let request=startFresh?undefined:data.request
     const cacheOnly=!!request
@@ -148,10 +156,11 @@ export function metaphorActions(session:BoardSession, placement:()=>Placement|un
           ? {context:data.context,count:1,exclusions:appendExclusions(data,id)}
           : {context:data.context,count:3}
       }
-      request={id:crypto.randomUUID(),payload}
+      request={id:crypto.randomUUID(),payload,view:startPlacement?.view}
     }
     const requestId=request.id
-    const startPlacement=placement()
+    const currentRequest={id:requestId,stopRequested:false,stopping:false}
+    active.set(id,currentRequest)
     session.setMetaphorStatus(id,{busy:true})
     if(!cacheOnly)edit(id,{request})
     let errorMessage:string|undefined
@@ -162,7 +171,9 @@ export function metaphorActions(session:BoardSession, placement:()=>Placement|un
         return
       }
       await session.flush()
+      if(currentRequest.stopRequested)return
       const result=await session.client.exploreMetaphors({...payload,id:requestId,cacheOnly})
+      if(currentRequest.stopRequested)return
       const visible=snapshot().workspace.annotations.find(mark=>mark.id===id)
       const current=visible??removed.get(id)?.mark
       if(current?.metaphor?.request?.id!==requestId || !matchesRequest(current.metaphor,payload))return
@@ -196,7 +207,7 @@ export function metaphorActions(session:BoardSession, placement:()=>Placement|un
             throw new Error('The metaphor agent repeated an option from this brief.')
         }
         const points=optionLocations(markRect(current),result.options.length,obstacles(startPlacement),
-          (placement()??startPlacement)?.view)
+          request.view??startPlacement?.view)
         const cards:BoardMark[]=result.options.map((option,index)=>({
           id:`${requestId}-${index}`,kind:'note',text:option.scene,points:[points[index]],
           metaphor:{kind:'option',briefId:id,context:payload.context,article:data.article,...option},
@@ -224,8 +235,32 @@ export function metaphorActions(session:BoardSession, placement:()=>Placement|un
     } catch(error) {
       errorMessage=error instanceof Error?error.message:String(error)
     } finally {
+      if(active.get(id)===currentRequest&&!currentRequest.stopRequested) {
+        active.delete(id)
+        removed.delete(id)
+        session.setMetaphorStatus(id,errorMessage?{error:errorMessage}:{})
+      }
+    }
+  }
+
+  async function stop(id:string) {
+    const request=active.get(id)
+    const current=snapshot().workspace.annotations.find(mark=>mark.id===id)??removed.get(id)?.mark
+    if(!request||request.stopping||current?.metaphor?.request?.id!==request.id)return
+    request.stopRequested=true
+    request.stopping=true
+    session.setMetaphorStatus(id,{busy:true,stopping:true})
+    try {
+      await session.client.stopMetaphor(request.id)
+      const mark=snapshot().workspace.annotations.find(mark=>mark.id===id)??removed.get(id)?.mark
+      if(mark?.metaphor?.request?.id===request.id)edit(id,{request:undefined})
+      active.delete(id)
       removed.delete(id)
-      session.setMetaphorStatus(id,errorMessage?{error:errorMessage}:{})
+      session.setMetaphorStatus(id,{})
+    } catch(error) {
+      request.stopping=false
+      const message=error instanceof Error?error.message:String(error)
+      session.setMetaphorStatus(id,{busy:true,error:message})
     }
   }
 
@@ -286,5 +321,5 @@ export function metaphorActions(session:BoardSession, placement:()=>Placement|un
     })
     return prompt.id
   }
-  return {edit,explore,submitDraft,deleteMarks,useAsPrompt}
+  return {edit,explore,stop,submitDraft,deleteMarks,useAsPrompt}
 }

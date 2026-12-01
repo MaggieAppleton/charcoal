@@ -1,4 +1,5 @@
 import {Icon} from './Icon.js'
+import type {Rect} from './board-geometry'
 import './metaphor-card.css'
 
 export type MetaphorOption = {title:string;scene:string;meaning:string;caveat:string}
@@ -7,7 +8,7 @@ type MetaphorRequestPayload = {context:string} & (
   {count:1;exclusions:MetaphorOption[];option?:never;feedback?:never} |
   {option:MetaphorOption;feedback:string;count?:never;exclusions?:never}
 )
-export type MetaphorRequest = {id:string} & (
+export type MetaphorRequest = {id:string;view?:Rect} & (
   {payload:MetaphorRequestPayload;fingerprint?:never} |
   {fingerprint:string;payload?:never}
 )
@@ -31,7 +32,7 @@ export type MetaphorData = {
   request?:MetaphorRequest
 }
 
-export type MetaphorStatus = {busy?:boolean;error?:string}
+export type MetaphorStatus = {busy?:boolean;stopping?:boolean;error?:string}
 
 export function MetaphorCard({id,data,selected,status,onOpen}:{
   id:string

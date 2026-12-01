@@ -7,10 +7,12 @@ import { PromptBlockChips } from './PromptBlockChips'
 import { PromptEditor, type PromptEditorHandle } from './PromptEditor'
 import {parseImageMentions} from './image-mentions.js'
 import { StudyControls } from './StudyControls'
+import { segmentKeys } from './segmented'
 import type { StudyMode, VariationAxis } from './model'
 import { StyleEditor } from './StyleEditor'
 import { activeStyle, type StyleStore } from './styles'
 import {MetaphorComposer, type MetaphorComposerProps} from './MetaphorComposer'
+import {GenerationIndicator} from './GenerationIndicator'
 import './composer.css'
 import './attachments.css'
 
@@ -22,6 +24,7 @@ type ComposerProps = {
   studyPreviews: {label: string; prompt: string}[]
   sending: boolean
   generating: boolean
+  stopping: boolean
   sent: boolean
   canSend: boolean
   missingReferences: boolean
@@ -51,6 +54,7 @@ type ComposerProps = {
   onSettings: (value: Settings) => void
   onStyleStore: (value: StyleStore) => void
   onSend: () => void
+  onStop: () => void
   onRemove: (id: string) => void
   onHighlight: (id: string | null) => void
   onReorder: (ids: string[]) => void
@@ -63,7 +67,7 @@ const dims = {
   Square: SIZES.Square.replace('x', ' × '),
   Tall: SIZES.Tall.replace('x', ' × '),
 }
-type Panel = 'style' | 'settings' | 'mode'
+type Panel = 'style' | 'settings'
 
 export function Composer(props: ComposerProps) {
   const {
@@ -77,13 +81,13 @@ export function Composer(props: ComposerProps) {
   const input = useRef<PromptEditorHandle>(null)
   const previousAttachments = useRef(new Set(attachments))
   const popup = useRef<HTMLDivElement>(null)
-  const modeTrigger = useRef<HTMLButtonElement>(null)
   const styleButton = useRef<HTMLButtonElement>(null)
   const settingsButton = useRef<HTMLButtonElement>(null)
   const style = activeStyle(styleStore)
   const checkList = checks.length < 2 ? checks[0] : checks.slice(0, -1).join(', ') + ' and ' + checks.at(-1)
   const isMetaphor = !!props.metaphor
-  const trigger = panel === 'mode' ? modeTrigger : panel === 'style' ? styleButton : settingsButton
+  const modeFocus = useRef(false)
+  const trigger = panel === 'style' ? styleButton : settingsButton
 
   useEffect(() => {
     if (isMetaphor) return
@@ -153,17 +157,25 @@ export function Composer(props: ComposerProps) {
     setPanel(current => current === panelName ? undefined : panelName)
   }
 
-  const modeButton = <button ref={modeTrigger} type="button" className="btn lead composer-mode-trigger" data-metaphor={isMetaphor||undefined}
-    aria-label={`Composer mode, ${isMetaphor?'Metaphor':'Illustration'}`} aria-haspopup="dialog"
-    aria-expanded={panel==='mode'} aria-controls={panel==='mode'?'composerMode':undefined}
-    data-tip="Composer mode" onClick={()=>toggle('mode')}>
-    <span>{isMetaphor?'Metaphor':'Illustration'}</span><Icon name="chevDown"/>
-  </button>
+  // The mode control moves between composers, so keep focus on it after a switch.
+  useEffect(() => {
+    if (!modeFocus.current) return
+    modeFocus.current = false
+    document.querySelector<HTMLElement>('.composer-modes [aria-checked="true"]')?.focus({ preventScroll: true })
+  }, [isMetaphor])
+
+  const modeButton = <div className="seg composer-modes" role="radiogroup" aria-label="Composer mode" onKeyDown={segmentKeys}>
+    <button type="button" role="radio" aria-checked={!isMetaphor} tabIndex={isMetaphor ? -1 : 0}
+      data-tip="Make images from a prompt" onClick={() => chooseMode(false)}>Illustration</button>
+    <button type="button" role="radio" aria-checked={isMetaphor} tabIndex={isMetaphor ? 0 : -1}
+      data-tip="Find visual metaphors for an article or idea" onClick={() => chooseMode(true)}>Metaphor</button>
+  </div>
 
   function chooseMode(metaphor: boolean) {
+    if (metaphor === isMetaphor) return
+    modeFocus.current = !!document.activeElement?.closest('.composer-modes')
     props.onMode(metaphor)
     setPanel(undefined)
-    requestAnimationFrame(()=>modeTrigger.current?.focus({preventScroll:true}))
   }
 
   return <>
@@ -203,21 +215,23 @@ export function Composer(props: ComposerProps) {
         <button ref={styleButton} type="button" className="btn lead" id="styleBtn" aria-haspopup="dialog"
           aria-expanded={panel === 'style'} aria-controls={panel === 'style' ? 'stylePop' : undefined}
           onClick={() => toggle('style')}>
-          <Icon name="palette" /><span id="styleName">{props.pauseStyle ? 'Style paused' : style?.name || 'No style'}</span><Icon name="chevDown" />
+          <Icon name="palette" /><span id="styleName">{props.pauseStyle && style ? 'Style paused' : style?.name || 'No style'}</span><Icon name="chevDown" />
         </button>
         <button ref={settingsButton} type="button" className="btn lead" id="setBtn" aria-haspopup="dialog"
           aria-expanded={panel === 'settings'} aria-controls={panel === 'settings' ? 'setPop' : undefined}
           onClick={() => toggle('settings')}>
-          <Icon name="sliders" />{props.studyMode === 'illustration' ? 'Sunburst 2.6' : props.studyMode === 'composition' ? 'Composition studies' : `${props.studyMode[0].toUpperCase()}${props.studyMode.slice(1)} studies`} <span className="muted" id="setSummary">{props.studyMode === 'composition' ? 'B&W' : settings.quality}</span>
+          <Icon name="sliders" /><span id="setSummary">{props.studyMode === 'composition' ? 'B&W thumbnails' : props.studyMode === 'illustration' ? settings.quality : `${props.studyMode[0].toUpperCase()}${props.studyMode.slice(1)} study`}</span>
+          <span className="muted">{settings.size} · {settings.count}</span>
         </button>
         <button type="button" className="btn icon" id="fpBtn" aria-expanded={showPrompt}
-          aria-controls={showPrompt ? 'fullPrompt' : undefined} aria-label="Full prompt" data-tip="Full prompt"
+          aria-controls={showPrompt ? 'fullPrompt' : undefined} aria-label="Full prompt" data-tip={showPrompt ? 'Hide full prompt' : 'Preview the full prompt'}
           onClick={() => setShowPrompt(!showPrompt)}><Icon name="doc" /></button>
         <span className="spacer" />
-        {props.generating && <span className="composer-generation-indicator" role="status" aria-label="Generating images"/>}
-        {(prompt.length > 0 || attachments.length > 0 || props.promptBlocks.length > 0) && <button type="button" className="btn icon"
-          aria-label="Clear prompt" data-tip="Clear prompt" onClick={() => { props.onClear(); input.current?.focus() }}>
-          <Icon name="eraser" />
+        {props.generating && <GenerationIndicator activity="Generating images" action="Stop image generation"
+          stopping={props.stopping} onStop={props.onStop}/>}
+        {(prompt.length > 0 || attachments.length > 0 || props.promptBlocks.length > 0) && <button type="button" className="btn composer-clear"
+          aria-label="Clear prompt" data-tip="Clear the prompt and attached images" onClick={() => { props.onClear(); input.current?.focus() }}>
+          Clear
         </button>}
         <button type="button" className="btn icon primary" id="send" aria-label={props.sent?'Submitted':'Send to Sunburst'}
           aria-busy={props.sending} data-sent={props.sent||undefined}
@@ -225,31 +239,26 @@ export function Composer(props: ComposerProps) {
       </div>
       </>}
     </div>
-    {panel === 'mode' && <div ref={popup} className="pop composer-mode-menu" id="composerMode" role="dialog" aria-label="Composer mode">
-      <button type="button" className="btn lead" aria-pressed={!isMetaphor} onClick={()=>chooseMode(false)}>
-        <Icon name="brush"/>Illustration
-      </button>
-      <button type="button" className="btn lead" aria-pressed={isMetaphor} onClick={()=>chooseMode(true)}>
-        <Icon name="doc"/>Metaphor
-      </button>
-    </div>}
     {!isMetaphor && panel === 'style' && <div ref={popup} className="pop style-pop" id="stylePop" role="dialog" aria-label="Style" style={{ width: 380 }}>
       <StyleEditor store={styleStore} assets={assets} attachments={attachments} onChange={onStyleStore} onImportExamples={onImportExamples} />
     </div>}
-    {!isMetaphor && panel === 'settings' && <div ref={popup} className="pop some-settings" id="setPop" role="dialog" aria-label="Sunburst 2.6 settings" style={{ width: 316 }}>
-      <StudyControls mode={props.studyMode} onMode={props.onStudyMode}
-        count={Number(settings.count)} hasTarget={!!target} regionalEdit={!!target && guideMode==='mask'}
-        variation={props.variation} suggestedVariation={props.suggestedVariation} isSuggested={props.isSuggested} onVariation={props.onVariation} />
+    {!isMetaphor && panel === 'settings' && <div ref={popup} className="pop some-settings" id="setPop" role="dialog" aria-label="Sunburst 2.6 settings" style={{ width: 372 }}>
+      <div className="settings-head"><span>Image settings</span><span className="muted">Sunburst 2.6</span></div>
       <Setting label="Quality" options={['Low', 'Medium', 'High']} value={settings.quality}
         onChange={quality => onSettings({ ...settings, quality })} />
       {props.studyMode!=='composition' && <Setting label="Complexity" options={['Low', 'Medium', 'High']} value={settings.complexity}
         onChange={complexity => onSettings({ ...settings, complexity })} />}
       <Setting label="Size" options={['Wide', 'Square', 'Tall']} value={settings.size} hints={dims}
         onChange={size => onSettings({ ...settings, size })} />
-      <Setting label="Variations" options={['1', '2', '3', '4']} value={settings.count}
-        onChange={count => onSettings({ ...settings, count })} />
       {target && <Setting label="Edit mode" options={['whole', 'mask', 'markup']} value={guideMode}
-        labels={{ whole: 'Whole image', mask: 'Edit area', markup: 'Annotations' }} onChange={onGuideMode} />}
+        labels={{ whole: 'Whole image', mask: 'Painted area', markup: 'Sketch notes' }} onChange={onGuideMode} />}
+      <div className="settings-group">
+        <Setting label="Variations" options={['1', '2', '3', '4']} value={settings.count}
+          onChange={count => onSettings({ ...settings, count })} />
+        <StudyControls mode={props.studyMode} onMode={props.onStudyMode}
+          count={Number(settings.count)} hasTarget={!!target} regionalEdit={!!target && guideMode==='mask'}
+          variation={props.variation} suggestedVariation={props.suggestedVariation} isSuggested={props.isSuggested} onVariation={props.onVariation} />
+      </div>
     </div>}
   </>
 }

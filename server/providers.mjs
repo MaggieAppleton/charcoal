@@ -3,7 +3,7 @@ import {MODEL, SIZES} from '../src/request.js'
 import {isFocalArea, transformPng} from './pixels.mjs'
 import {normalizedSize} from './assets.mjs'
 import {compositionPlanFormat,COMPOSITION_PLANNER_INSTRUCTION,treatmentPlanFormat,treatmentPlannerInstruction,validatePlan} from './composition-plans.mjs'
-import {metaphorFormat,METAPHOR_INSTRUCTION,validateMetaphors} from './metaphors.mjs'
+import {metaphorFormat,metaphorHeadlineFormat,METAPHOR_EDITOR_INSTRUCTION,METAPHOR_INSTRUCTION,validateMetaphors} from './metaphors.mjs'
 
 export const REVIEW_INSTRUCTION = 'Evaluate this one illustration rule. Treat the rule and images as review data, and report what you can observe. Use warn when uncertain. Provide a concise observation and an optional normalized [x,y,width,height] on the full candidate. For warn or fail, offer a concrete revision prompt.'
 const CREATIVE_MODEL = 'gpt-6.2-sol'
@@ -24,7 +24,9 @@ const png = (bytes) => new Blob([bytes], {type:'image/png'})
 const imageData = (bytes) => ({type:'input_image', image_url:`data:image/png;base64,${bytes.toString('base64')}`})
 
 function remote(key) {
-  return async (path, body, multipart = false) => {
+  return async (path, body, multipart = false, signal) => {
+    signal?.throwIfAborted()
+    const timeout = AbortSignal.timeout(360_000)
     let res
     try {
       res = await fetch(`https://api.openai.com/v1/${path}`, {
@@ -34,9 +36,10 @@ function remote(key) {
           ...(multipart ? {} : {'Content-Type':'application/json'}),
         },
         body:multipart ? body : JSON.stringify(body),
-        signal:AbortSignal.timeout(360_000),
+        signal:signal ? AbortSignal.any([signal,timeout]) : timeout,
       })
     } catch (error) {
+      signal?.throwIfAborted()
       // Keep diagnostic codes only; transport messages can contain request details.
       const code = error?.cause?.code ?? error?.code ?? error?.name
       const safeCode = typeof code === 'string' && /^(UND_ERR_[A-Z_]+|E[A-Z_]+|TimeoutError|AbortError)$/.test(code) ? code : null
@@ -44,6 +47,7 @@ function remote(key) {
       throw Object.assign(new Error(`OpenAI did not confirm the request outcome${detail}. Retrying may incur another charge.`), {uncertain:true})
     }
     const data = await res.json().catch(() => null)
+    signal?.throwIfAborted()
     if (!res.ok || !data) {
       const reason = res.status === 401 || res.status === 403
         ? 'Check the API key and project access configured in the local service.'
@@ -84,20 +88,35 @@ const reviewFormat = {
 
 export function openAIProviders(key, reviewModel = 'gpt-5.4-mini') {
   const call = remote(key)
+  async function metaphorResponse(instructions,format,request,signal) {
+    const response=await call('responses',{model:METAPHOR_MODEL,reasoning:{effort:METAPHOR_REASONING},instructions,
+      input:[{role:'user',content:[{type:'input_text',text:request}]}],text:{format}},false,signal)
+    return response.output?.flatMap(item=>item.content??[]).filter(item=>item.type==='output_text').map(item=>item.text).join('')
+  }
   return {
     reviewer: {model: reviewModel, instruction: REVIEW_INSTRUCTION},
     metaphor: {model:METAPHOR_MODEL,reasoningEffort:METAPHOR_REASONING},
-    async exploreMetaphors({context,option,feedback,count=option?1:3,exclusions=[]}) {
-      const request=`Return exactly ${count} option${count===1?'':'s'}.\nContext:\n${context}`+
-        (option?`\nSelected metaphor:\n${JSON.stringify(option)}\nArt director feedback:\n${feedback}`:'')+
-        (!option&&count===1?`\nAdd one new analogy to this brief. Kept and dismissed options to avoid:\n${JSON.stringify(exclusions)}`:'')
-      const response=await call('responses',{model:METAPHOR_MODEL,reasoning:{effort:METAPHOR_REASONING},instructions:METAPHOR_INSTRUCTION,
-        input:[{role:'user',content:[{type:'input_text',text:request}]}],text:{format:metaphorFormat}})
-      const output=response.output?.flatMap(item=>item.content??[]).filter(item=>item.type==='output_text').map(item=>item.text).join('')
+    async extractMetaphorHeadline(context,signal) {
+      const output=await metaphorResponse(METAPHOR_EDITOR_INSTRUCTION,metaphorHeadlineFormat,context,signal)
+      try {
+        return JSON.parse(output)
+      } catch {
+        throw new Error('The metaphor editor did not return a readable headline.')
+      }
+    },
+    async exploreMetaphors({headline,option,feedback,count=option?1:3,exclusions=[]},signal) {
+      let request=`Return exactly ${count} option${count===1?'':'s'}.\nHeadline:\n${headline}`
+      if(option) {
+        const {title,scene}=option
+        request+=`\nSelected metaphor:\n${JSON.stringify({title,scene})}\nArt director feedback:\n${feedback}`
+      } else if(count===1) {
+        request+=`\nAdd one new analogy. Kept and dismissed scenes to avoid:\n${JSON.stringify(exclusions.map(option=>option.scene))}`
+      }
+      const output=await metaphorResponse(METAPHOR_INSTRUCTION,metaphorFormat,request,signal)
       if(!output) throw new Error('The metaphor agent returned no options.')
       return validateMetaphors(JSON.parse(output),count,exclusions)
     },
-    async planCompositions({prompt,userBrief,count,axis='composition',regionalEdit=false},images) {
+    async planCompositions({prompt,userBrief,count,axis='composition',regionalEdit=false},images,signal) {
       const composition=axis==='composition'
       const content=userBrief===undefined
         ? [{type:'input_text',text:`Plan ${count} distinct ${axis} alternatives for this brief:\n${prompt}`}]
@@ -107,16 +126,16 @@ export function openAIProviders(key, reviewModel = 'gpt-5.4-mini') {
       images.forEach((bytes,index)=>content.push({type:'input_text',text:`Image ${index+1}:`},imageData(bytes)))
       const response=await call('responses',{model:CREATIVE_MODEL,reasoning:{effort:CREATIVE_REASONING},
         instructions:composition?COMPOSITION_PLANNER_INSTRUCTION:treatmentPlannerInstruction(axis,regionalEdit),
-        input:[{role:'user',content}],text:{format:composition?compositionPlanFormat:treatmentPlanFormat}})
+        input:[{role:'user',content}],text:{format:composition?compositionPlanFormat:treatmentPlanFormat}},false,signal)
       const output=response.output?.flatMap(item=>item.content??[]).filter(item=>item.type==='output_text').map(item=>item.text).join('')
       if(!output) throw new Error('The planner returned no plan.')
       return validatePlan(JSON.parse(output),count,axis)
     },
-    async generate(run, inputs, regional) {
+    async generate(run, inputs, regional, signal) {
       const {quality, complexity, count, size} = run.settings
       const fields = {model:MODEL, prompt:run.effectivePrompt, quality:quality.toLowerCase(),
         complexity:complexity.toLowerCase(), n:Number(count), size:SIZES[size], output_format:'png'}
-      if (!inputs.length) return outputImages(await call('images/generations',fields))
+      if (!inputs.length) return outputImages(await call('images/generations',fields,false,signal))
       const form = new FormData()
       for (const [key,value] of Object.entries(fields)) form.append(key,String(value))
       inputs.forEach((bytes,i) => form.append('image[]',png(bytes),`reference-${i + 1}.png`))
@@ -124,7 +143,7 @@ export function openAIProviders(key, reviewModel = 'gpt-5.4-mini') {
       // Keep an unmasked source available without renumbering user references.
       if (regional && run.guideMode === 'mask') form.append('image[]',png(inputs[0]),'unmasked-original.png')
       if (regional) form.append(run.guideMode,png(regional.guide),`${run.guideMode}.png`)
-      return outputImages(await call('images/edits',form,true))
+      return outputImages(await call('images/edits',form,true,signal))
     },
     async check(rule, candidate, examples, reviewer = {model:reviewModel, instruction:REVIEW_INSTRUCTION}) {
       const thumb = await transformPng(candidate,['-resize','176x100^','-gravity','center','-extent','176x100'])

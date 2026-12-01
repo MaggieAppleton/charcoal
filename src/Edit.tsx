@@ -119,9 +119,9 @@ export function Edit({asset,guides,mode,onChange,onClose,origin,initialLayer}: {
   function cancelStroke() { pointer.current=null; setDraft(null); setCursor(null) }
 
   const tools = <div className="tools redline-tools" id="editTools" role="toolbar" aria-label="Image editing tools">
-    <div className="seg" role="radiogroup" aria-label="Layer" onKeyDown={segmentKeys}>
-      <button type="button" ref={layer==='area'?layerButton:undefined} role="radio" data-layer="area" aria-checked={layer==='area'} tabIndex={layer==='area'?0:-1} onClick={()=>chooseLayer('area')} data-tip="Paint to guide a local edit (A)"><Icon name="brush"/>Edit area</button>
-      <button type="button" ref={layer==='sketch'?layerButton:undefined} role="radio" data-layer="sketch" aria-checked={layer==='sketch'} tabIndex={layer==='sketch'?0:-1} onClick={()=>chooseLayer('sketch')} data-tip="Draw revision instructions on the image (S)"><Icon name="pen"/>Annotate</button>
+    <div className="seg redline-modes" role="radiogroup" aria-label="Edit mode" onKeyDown={segmentKeys}>
+      <button type="button" ref={layer==='area'?layerButton:undefined} role="radio" data-layer="area" aria-checked={layer==='area'} tabIndex={layer==='area'?0:-1} onClick={()=>chooseLayer('area')} data-tip="Change just the painted part (A)"><Icon name="brush"/>Paint area</button>
+      <button type="button" ref={layer==='sketch'?layerButton:undefined} role="radio" data-layer="sketch" aria-checked={layer==='sketch'} tabIndex={layer==='sketch'?0:-1} onClick={()=>chooseLayer('sketch')} data-tip="Draw directions; the whole image may change (S)"><Icon name="pen"/>Sketch notes</button>
     </div>
     <div className="seg" role="radiogroup" aria-label="Tool" onKeyDown={segmentKeys}>
       {layer==='area'
@@ -139,10 +139,10 @@ export function Edit({asset,guides,mode,onChange,onClose,origin,initialLayer}: {
   </div>
   const pct = Math.min(100,Math.max(1,Math.round(percentage)))
   const readout = layer==='sketch'
-    ? <><span className="redline-label">Annotations</span> guide the revision. The whole image may change.</>
+    ? <><b>Sketch notes</b> · Draw arrows, boxes or text to direct the change. The whole image may be redrawn.{percentage>0&&<span className="muted"> Your painted area is set aside while sketching.</span>}</>
     : percentage
-      ? <>The <span className="k-area">painted {pct}%</span> guides the edit. Changes blend into the surrounding image.</>
-      : <>Paint over the part of <b>{asset.name}</b> that should change.</>
+      ? <><b>Paint area</b> · The <span className="k-area">painted {pct}%</span> will change. Changes blend into the surrounding image.</>
+      : <><b>Paint area</b> · Paint over the part of <b>{asset.name}</b> that should change. The rest of the image stays as it is.</>
   return <ImageStage asset={asset} tools={tools} readout={readout} onClose={close} origin={origin}>
     {(width,height) => <>
       <PaintCanvas width={width} height={height} guides={draft?[...guides,draft]:guides}

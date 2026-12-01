@@ -32,6 +32,7 @@
 .run-list-row .muted { margin-left: auto }
 .empty-import { position: absolute; top: 36%; left: 50%; transform: translate(-50%,-50%); z-index: 3; background: var(--surface); box-shadow: var(--shadow-control) }
 .status-toast { position: absolute; bottom: calc(var(--composer-h) + 26px); left: 50%; transform: translateX(-50%); display: flex; gap: 4px; align-items: center; max-width: min(480px,calc(100% - 110px)); padding: 4px 4px 4px 10px; border-radius: 8px; background: var(--surface); box-shadow: var(--shadow-pop); z-index: 40 }
+.status-toast-quiet { padding: 6px 12px; pointer-events: none }
 .status-toast span { line-height: 18px }
 .status-toast .btn { flex: none }
 

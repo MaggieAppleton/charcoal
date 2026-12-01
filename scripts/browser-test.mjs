@@ -7,7 +7,7 @@ import {chromium} from 'playwright'
 import {checkPromptBlocks} from './prompt-blocks-check.mjs'
 import {decodeRgba} from '../server/assets.mjs'
 import {
-  checkBoardArchive,checkImageRename,checkMarqueeLimit,checkNoteDraft,checkPlacementHistoryAndDrag,checkStyleLifecycle,
+  checkBoardArchive,checkCrossBoardCopyPaste,checkImageRename,checkMarqueeLimit,checkNoteDraft,checkPlacementHistoryAndDrag,checkStyleLifecycle,
 } from './qa-browser-checks.mjs'
 
 const output=process.env.CHARCOAL_EVIDENCE
@@ -88,7 +88,7 @@ async function run(page,prompt,count,refreshDuring=false) {
 }
 const ctx = (page,id)=>page.locator(`.ctx[data-tile="${id}"]`)
 async function paint(page,layer='area') {
-  await page.getByRole('radio',{name:layer==='area'?'Edit area':'Annotate',exact:true}).click()
+  await page.getByRole('radio',{name:layer==='area'?'Paint area':'Sketch notes',exact:true}).click()
   const bounds=await page.locator('.paint-surface').boundingBox()
   await page.mouse.move(bounds.x+bounds.width*.63,bounds.y+bounds.height*.24)
   await page.mouse.down()
@@ -209,7 +209,7 @@ try {
   assert.match(multi.effectivePrompt,/few broad silhouettes/)
 
   await tile(page,'s1').click()
-  await ctx(page,'s1').getByRole('button',{name:'Edit area'}).click()
+  await ctx(page,'s1').getByRole('button',{name:'Edit',exact:true}).click()
   await page.getByRole('button',{name:'Hide overlay'}).click()
   await paint(page)
   await page.getByRole('button',{name:'Hide overlay'}).waitFor()
@@ -256,7 +256,11 @@ try {
   const id=mask.candidates[0].id
   await placedView(page,id)
   await tile(page,id).click()
-  await ctx(page,id).getByRole('button',{name:/to look at/}).click()
+  const reviewAction=ctx(page,id).getByRole('button',{name:/^Review, .*to look at/})
+  assert.equal(await reviewAction.getAttribute('data-review'),'warn')
+  assert.match(await reviewAction.innerText(),/^Review/)
+  assert.doesNotMatch(await reviewAction.innerText(),/look at|passed/)
+  await reviewAction.click()
   await page.getByRole('radio',{name:'Result',exact:true}).focus()
   await page.keyboard.press('ArrowRight')
   assert.equal(await page.getByRole('radio',{name:'Source',exact:true}).getAttribute('aria-checked'),'true')
@@ -283,7 +287,7 @@ try {
   assert.equal((await savedWorkspace((w)=>w.target===id)).guides[id].length,mask.guide.length)
 
   await tile(page,id).click()
-  await ctx(page,id).getByRole('button',{name:'Edit area',exact:true}).click()
+  await ctx(page,id).getByRole('button',{name:'Edit',exact:true}).click()
   await paint(page,'sketch')
   await page.getByRole('button',{name:'Done',exact:true}).click()
   const markup=await run(page,'Follow the sketch line to bend the branch.',1)
@@ -330,8 +334,26 @@ try {
   assert.deepEqual((await get()).workspace.camera,moved.camera)
   await page.getByRole('button',{name:/^Workspace, /}).click()
   await page.getByRole('button',{name:'Runs',exact:true}).click()
-  await page.getByRole('dialog',{name:'Runs',exact:true}).waitFor()
+  const runsPanel=page.getByRole('dialog',{name:'Runs',exact:true})
+  await runsPanel.waitFor()
+  const runRows=runsPanel.getByRole('navigation',{name:'Run history'}).locator('.runs-row')
+  const record=runsPanel.getByRole('region',{name:'Run record'})
+  assert.ok(await runRows.count()>=2,'the run history lists every run')
+  assert.equal(await runRows.first().getAttribute('aria-current'),'true','the newest run opens first')
+  const panelBox=await runsPanel.boundingBox()
+  assert.ok(panelBox.width>=900,'runs open in a wide split view')
+  const firstHeadline=await record.locator('h3').innerText()
+  await runRows.nth(1).click()
+  assert.equal(await runRows.nth(1).getAttribute('aria-current'),'true')
+  assert.notEqual(await record.locator('h3').innerText(),firstHeadline,'choosing a run shows its record')
+  await record.getByRole('heading',{name:'Settings',exact:true}).waitFor()
+  const technical=record.locator('details.runs-technical')
+  assert.equal(await technical.getAttribute('open'),null,'technical details start collapsed')
+  assert.doesNotMatch(await record.innerText(),/[{]\s*"/,'no raw JSON in the run record')
+  await technical.locator('summary').click()
+  await record.getByRole('heading',{name:'Prompt sent to the model',exact:true}).waitFor()
   await page.keyboard.press('Escape')
+  console.log('Runs split view passed: wide list and record, selection, structured settings and collapsed technical details.')
   const openProject=page.locator('input[aria-label="Open project"]')
   const replaceBoard=page.getByRole('dialog',{name:'Replace board?'})
   await page.locator('#prompt').fill('Keep this draft when I cancel')
@@ -369,7 +391,7 @@ try {
     return match?.status==='done'&&match
   })
   assert.equal(retryResult.candidates.length,1)
-  await page.getByRole('button',{name:'Close run record'}).click()
+  await page.getByRole('button',{name:'Close runs'}).click()
   const oldCard=page.locator('.board-job').filter({hasText:'Interrupted example'})
   assert.equal(await oldCard.count(),0)
   // Failed and interrupted placeholders can leave the canvas without losing their run records.
@@ -417,7 +439,7 @@ try {
     await page.getByRole('button',{name:'Runs',exact:true}).click()
     await page.getByRole('dialog',{name:'Runs',exact:true}).getByRole('button',{name:new RegExp(failed.label)}).click()
     assert.equal(await page.getByRole('button',{name:'Retry generation',exact:true}).count(),1)
-    await page.getByRole('button',{name:'Close run record'}).click()
+    await page.getByRole('button',{name:'Close runs'}).click()
   }
   console.log('Failed run removal passed: trash, keyboard, undo/redo, reload, narrow canvas and retained retry history.')
 
@@ -575,7 +597,8 @@ try {
   await checkNoteDraft(page,tools)
 
 
-  // Switching boards restores the board's own references, styles, images and draft.
+  // Switching boards restores the board's own references, active style, images
+  // and draft, while every board shares one style library.
   const catalogButton=page.getByRole('button',{name:/^Workspace, /})
   await catalogButton.click()
   const firstBoard=await page.getByRole('group',{name:'Boards'}).locator('[aria-current=true]').innerText()
@@ -584,6 +607,20 @@ try {
   await page.getByRole('button',{name:'Create board',exact:true}).click()
   await page.getByRole('button',{name:'Import images',exact:true}).waitFor()
   assert.equal(await page.locator('#styleName').innerText(),'No style')
+  await page.locator('#styleBtn').click()
+  await page.getByRole('button',{name:'Create a style',exact:true}).click()
+  const sharedName=page.getByRole('textbox',{name:'Style name',exact:true})
+  await sharedName.fill('Shared ink')
+  await sharedName.press('Enter')
+  await page.locator('#styleSwitch').click()
+  await page.getByRole('menuitemradio',{name:'Field notes'}).waitFor()
+  await page.getByRole('menuitemradio',{name:'No style'}).click()
+  assert.equal(await page.locator('#styleName').innerText(),'No style')
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(async()=>{
+    const {styles}=await (await fetch('/api/styles?board='+new URLSearchParams(location.search).get('board'))).json().catch(()=>({styles:[]}))
+    return styles.some(style=>style.name==='Shared ink')
+  }).catch(()=>{})
   await referenceButton.click()
   assert.equal(await library.locator('.reference-row').count(),0)
   await page.keyboard.press('Escape')
@@ -592,6 +629,12 @@ try {
   await page.getByRole('button',{name:firstBoard.trim(),exact:true}).click()
   await tile(page,references[0]).waitFor()
   assert.equal(await page.locator('#styleName').innerText(),'Field notes')
+  await page.locator('#styleBtn').click()
+  await page.locator('#styleSwitch').click()
+  await page.getByRole('menuitemradio',{name:'Shared ink'}).waitFor()
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('Escape')
+  console.log('Shared styles passed: a style made on one board is offered on another, and each board keeps its own active style.')
   await referenceButton.click()
   assert.equal(await library.locator('.reference-row').count(),2)
   await page.keyboard.press('Escape')
@@ -608,6 +651,10 @@ try {
   await catalogButton.click()
   await page.getByRole('button',{name:firstBoard.trim(),exact:true}).click()
   await tile(page,'walkers').waitFor()
+  await checkCrossBoardCopyPaste(page,{
+    catalogButton,firstBoard,tile,
+    samplePng:await readFile(new URL('../public/samples/s1.png',import.meta.url)),
+  })
   await detachAll(page)
   await page.locator('#prompt').fill('')
   await page.locator('#setBtn').click()

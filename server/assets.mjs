@@ -7,6 +7,7 @@ const MAX_EDGE = 10_000;
 const MAX_PIXELS = 24_000_000;
 const MAX_PNG_BYTES = MAX_PIXELS * 4 + 2 * MiB;
 export const MAX_ASSET_BYTES = 50 * MiB;
+export const MAX_COPY_ASSETS = 100;
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const HEIC_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx']);
 const AVIF_BRANDS = new Set(['avif', 'avis']);
@@ -116,7 +117,8 @@ export async function encodeRgba(data, width, height) {
   ], data);
 }
 
-export async function importAsset(store, { name, bytes }, { id = randomUUID(), normalized = false } = {}) {
+export async function importAsset(store, { name, bytes }, { id = randomUUID(), normalized = false, signal } = {}) {
+  signal?.throwIfAborted();
   if (!assetIdIsValid(id)) throw imageError('Invalid asset ID.');
   if (!(bytes instanceof Uint8Array) || !bytes.byteLength) throw imageError('Image data is missing.');
   if (bytes.byteLength > (normalized ? MAX_PNG_BYTES : MAX_ASSET_BYTES)) {
@@ -127,7 +129,25 @@ export async function importAsset(store, { name, bytes }, { id = randomUUID(), n
   const png = normalized ? original : await normalize(original, coder);
   const { width, height } = normalizedSize(png);
   if (normalized) await decodeRgba(png);
+  signal?.throwIfAborted();
   return store.putAsset({ id, name: assetName(name), width, height }, { original, normalized: png, mime });
+}
+
+export function copyAssets(sourceStore, targetStore, assetIds) {
+  if (!Array.isArray(assetIds) || assetIds.length === 0) {
+    throw imageError('Select at least one image to copy.');
+  }
+  if (assetIds.length > MAX_COPY_ASSETS) {
+    throw imageError(`Copy at most ${MAX_COPY_ASSETS} images at a time.`);
+  }
+  const entries = assetIds.map(id => {
+    if (!assetIdIsValid(id)) throw imageError('Invalid asset ID.');
+    const entry = sourceStore.readAssetEntry(id);
+    if (!entry) throw imageError('One or more copied images are no longer available.', 404);
+    return entry;
+  });
+  return entries.map(({ name, width, height, mime, original, normalized }) =>
+    targetStore.putAsset({ id: randomUUID(), name, width, height }, { original, normalized, mime }));
 }
 
 export function readAsset(store, id, variant = 'normalized') {

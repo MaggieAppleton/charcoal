@@ -1,4 +1,6 @@
 import {createHash} from 'node:crypto'
+import {imageBatches} from '../src/image-submissions.js'
+import {awaitUnlessStopped, runStopKey} from './stop.mjs'
 import {readAsset} from './assets.mjs'
 import {BATCH_PLAN_CONTRACT_VERSION,MAX_BATCH_BRIEF_LENGTH,MAX_RENDER_BRIEF_LENGTH,MAX_RUN_PROMPT_LENGTH,renderComposition} from '../src/composition-plan.js'
 
@@ -69,12 +71,15 @@ export function validatePlan(plan,count,axis='composition') {
 
 export function createCompositionPlans(store,runtime) {
   const pending=new Map()
+  const stopped = () => Object.assign(new Error('This image batch was stopped.'),{status:409})
   return {
     get busy(){return pending.size>0},
+    stop(id) { pending.get(id)?.controller.abort() },
     recover(id) {
+      if(store.get(runStopKey(id),false)) return null
       const workspace=store.get('workspace',null)
-      const batch=workspace?.pendingSubmission
-      if(!batch || batch.ids[0]!==id || batch.ids.length<2) return null
+      const batch=imageBatches(workspace).find(batch=>batch.ids[0]===id)
+      if(!batch || batch.ids.length<2) return null
       const plan=store.get(`composition-plan:${id}`,null)?.plan
       if(plan?.alternatives?.length!==batch.ids.length ||
         !plan.alternatives.every(alternative=>alternative.renderPrompt?.trim())) return null
@@ -83,7 +88,7 @@ export function createCompositionPlans(store,runtime) {
       // Recover only a plan consistent with the assignments already accepted.
       return batch.ids.every((runId,index)=>{
         const run=runs.find(run=>run.id===runId)
-        if(!run)return renderComposition('',plan,index,undefined,workspace.studyMode).length<=MAX_RUN_PROMPT_LENGTH
+        if(!run)return renderComposition('',plan,index,undefined,batch.studyMode??workspace.studyMode).length<=MAX_RUN_PROMPT_LENGTH
         return run.prompt.startsWith(`${plan.alternatives[index].renderPrompt.trim()}\n\n`)
       }) ? plan : null
     },
@@ -93,6 +98,7 @@ export function createCompositionPlans(store,runtime) {
         new Set(input.inputs).size!==input.inputs.length||!input.inputs.every(id=>store.getAsset(id)))
         throw new Error('Invalid batch planning request.')
       const {id,prompt,userBrief,inputs,count,axis='composition',contractVersion=1,regionalEdit=false}=input
+      if(store.get(runStopKey(id),false)) throw stopped()
       if (![1,2,3,BATCH_PLAN_CONTRACT_VERSION].includes(contractVersion) || typeof regionalEdit!=='boolean' ||
         (regionalEdit && (contractVersion===1 || axis==='composition'))) throw new Error('Invalid batch planning contract.')
       if(contractVersion>=3 && (typeof userBrief!=='string'||!userBrief.trim()||userBrief.length>100000))
@@ -108,27 +114,34 @@ export function createCompositionPlans(store,runtime) {
       const saved=store.get(key,null)
       if(saved) {
         if(saved.fingerprint!==fingerprint) throw new Error('This plan belongs to a different brief.')
-        if(pending.has(id)) return pending.get(id)
+        if(pending.has(id)) return pending.get(id).task
         if(saved.plan) return saved.plan
         throw new Error(saved.error??'Batch planning was interrupted. No images were submitted. Adjust the brief to start a new plan.')
       }
-      const batch=store.get('workspace',null)?.pendingSubmission
-      if(store.get('run-receipt:'+id,null) || (batch?.recoveryOnly && batch.ids[0]===id)) throw new Error('The original batch plan is unavailable. Start a new batch to continue.')
+      const imported=imageBatches(store.get('workspace',null)).some(batch=>batch.ids[0]===id&&batch.recoveryOnly)
+      if(store.get('run-receipt:'+id,null) || imported) throw new Error('The original batch plan is unavailable. Start a new batch to continue.')
       if(contractVersion!==BATCH_PLAN_CONTRACT_VERSION) throw new Error('Reload Charcoal and start a new batch to plan individual render briefs.')
       if(userBrief.length>MAX_BATCH_BRIEF_LENGTH) throw Object.assign(
         new Error('Use up to 20,000 characters in a batch prompt.'),{status:400})
       if(!runtime.engine?.planCompositions) throw new Error('Connect OpenAI before planning alternatives.')
       store.set(key,{fingerprint})
-      const task=Promise.resolve().then(()=>runtime.engine.planCompositions({prompt,count,...axisContext,...contractContext},images)).then(plan=>{
+      const controller=new AbortController()
+      const {signal}=controller
+      const task=Promise.resolve().then(()=>{
+        signal.throwIfAborted()
+        return awaitUnlessStopped(runtime.engine.planCompositions({prompt,count,...axisContext,...contractContext},images,signal),signal)
+      }).then(plan=>{
+        signal.throwIfAborted()
         validatePlan(plan,count,axis)
         store.set(key,{fingerprint,plan})
         return plan
       }).catch(error=>{
+        if(signal.aborted) throw stopped()
         const detail=`${error.message} No images were submitted. Adjust the brief to start a new plan.`
         store.set(key,{fingerprint,error:detail})
         throw new Error(detail)
       }).finally(()=>pending.delete(id))
-      pending.set(id,task)
+      pending.set(id,{task,controller})
       return task
     },
   }

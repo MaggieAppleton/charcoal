@@ -62,7 +62,7 @@ export function Review({asset,assets,run,candidate,action,onClose,onRevise,onDet
       <button role="radio" type="button" aria-checked={!comparing} tabIndex={(!comparing)?0:-1} onClick={()=>setComparing(false)}>Result</button>
       <button role="radio" type="button" aria-checked={comparing} tabIndex={(comparing)?0:-1} onClick={()=>setComparing(true)}>Source</button>
     </div>}
-    {protection && <button className="btn lead" type="button" aria-pressed={showArea} onClick={()=>setShowArea(!showArea)}><Icon name="brush"/>Edit area</button>}
+    {protection && <button className="btn lead" type="button" aria-pressed={showArea} onClick={()=>setShowArea(!showArea)}><Icon name="brush"/>Painted area</button>}
     {source && <span className="sep"/>}
     <button className="btn icon" type="button" onClick={onClose} aria-label="Close" data-tip="Close (Esc)"><Icon name="x"/></button>
   </div>

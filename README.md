@@ -20,7 +20,7 @@ Boards and images are stored locally in `.charcoal/studio`. The local service se
 
 ## Edit part of an image
 
-Choose **Edit area** and paint over the subject you want to change, including nearby contours that need to move with it. Changes fade into the surrounding illustration. Charcoal checks that pixels beyond the blend match the source exactly. Use **Annotate** to guide wider revisions.
+Choose **Edit** and use **Paint area** to paint over the subject you want to change, including nearby contours that need to move with it. Changes fade into the surrounding illustration. Charcoal checks that pixels beyond the blend match the source exactly. Switch to **Sketch notes** to guide wider revisions.
 
 ![The brush tools mark a patch of water next to the boat](docs/screenshots/edit-area.png)
 

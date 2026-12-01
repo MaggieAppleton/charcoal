@@ -21,6 +21,9 @@ type BoardAction = { undo: () => void; redo: () => void };
 export type BoardHandle = {
   clientToWorld: (clientX: number, clientY: number) => Point;
   getImageRect: (id: string) => Rect | undefined;
+  getSelectedImages: () => Array<{ id: string; name: string; rect: Rect }>;
+  selectImages: (ids: string[]) => void;
+  clearSelection: () => void;
   locate: (id: string) => void;
   focusImage: (id: string) => void;
   focus: () => void;
@@ -33,10 +36,10 @@ type JobCard = { id: string; label: string; status: string; rect: Rect; onOpen: 
 type BoardProps = {
   items: BoardImage[];
   positions: Record<string, Rect>;
+  savedPositions: Record<string, Rect>;
   deletedImageIds?: string[];
   pinnedIds?: string[];
   onTogglePin?: (id: string) => void;
-  onAnnotate?: (id: string) => void;
   camera: Camera;
   annotations: BoardMark[];
   history: ReturnType<typeof createBoardHistory>;
@@ -56,7 +59,6 @@ type BoardProps = {
   onActive: (id: string | null) => void;
   onHighlight: (id: string | null) => void;
   onEdit: (id: string) => void;
-  onRename: (id: string, trigger: HTMLButtonElement) => void;
   onDelete: (ids: string[], markIds: string[]) => BoardAction;
   onReview: (id: string) => void;
   onFlatten: (file: File, point: Point) => void | Promise<void>;
@@ -69,14 +71,15 @@ const boxStyle = (rect: Rect): BoardStyle => ({ left: rect.x, top: rect.y, width
 
 export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, ref) {
   const {
-    items, positions, deletedImageIds, annotations, attachments, camera, active, target, highlighted, disabled = false, jobs = [],
-    promptBlockIds, onTogglePromptBlock, pinnedIds = [], onTogglePin, onAnnotate,
-    onChange, onToggle, onActive, onHighlight, onEdit, onRename, onDelete, onReview, onFlatten,
+    items, positions, savedPositions, deletedImageIds, annotations, attachments, camera, active, target, highlighted, disabled = false, jobs = [],
+    promptBlockIds, onTogglePromptBlock, pinnedIds = [], onTogglePin,
+    onChange, onToggle, onActive, onHighlight, onEdit, onDelete, onReview, onFlatten,
   } = props;
   const view = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const navigation = useBoardCamera(view, content, camera, next => onChange({ camera: next }), disabled);
   const tiles = useRef(new Map<string, HTMLButtonElement>());
+  const pendingFocus = useRef<{id: string; tile: HTMLButtonElement} | null>(null);
   const space = useRef(false);
   const history = useSyncExternalStore(props.history.subscribe, props.history.snapshot);
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -90,10 +93,27 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
   const [error, setError] = useState('');
   const pinned = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const rects = useMemo(() => {
-    const layout = size.width ? imageRects(items, positions, size.width) : { ...positions };
+    const layout = size.width ? imageRects(items, positions, size.width)
+      : Object.fromEntries(items.flatMap(item => positions[item.id] ? [[item.id, positions[item.id]]] : []));
     for (const id of deletedImageIds ?? []) delete layout[id];
     return layout;
   }, [items, positions, size.width, deletedImageIds]);
+  const pendingRects = Object.fromEntries(jobs.filter(job => job.status === 'pending')
+    .map(job => [job.id, positions[job.id] ?? job.rect]));
+  const moveRects = { ...rects, ...pendingRects };
+  const candidatesByRun = new Map(items.flatMap(item => item.generationId && rects[item.id] ? [[item.generationId, item.id]] : []));
+  const selection = new Set([...canvasSelection].map(id => pendingRects[id] ? id : candidatesByRun.get(id) ?? id)
+    .filter(id => moveRects[id]));
+
+  useLayoutEffect(() => {
+    const previous = pendingFocus.current;
+    if (!previous || previous.tile.isConnected) return;
+    pendingFocus.current = null;
+    if (document.activeElement !== document.body) return;
+    const result = candidatesByRun.get(previous.id);
+    const next = result ? tiles.current.get(result) : view.current;
+    next?.focus({ preventScroll: true });
+  });
 
   useLayoutEffect(() => {
     const node = view.current!;
@@ -107,7 +127,7 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
   function commit(patch: BoardPatch) {
     const {annotations: nextMarks, ...rest} = patch;
     const previous = {
-      positions: patch.positions && Object.fromEntries(Object.keys(patch.positions).map(id => [id, positions[id]])),
+      positions: patch.positions && Object.fromEntries(Object.keys(patch.positions).map(id => [id, savedPositions[id]])),
       markPoints: patch.markPoints && Object.fromEntries(annotations.filter(mark => patch.markPoints?.[mark.id]).map(mark => [mark.id, mark.points])),
     };
     const markChanges: MarkChanges = new Map();
@@ -127,7 +147,7 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
         redo: { positions: patch.positions, markPoints: patch.markPoints, markChanges: nextMarks ? markChanges : undefined },
       });
     }
-    onChange({ ...rest, ...(nextMarks && { markChanges }), ...(patch.positions && { positions: { ...positions, ...patch.positions } }) });
+    onChange({ ...rest, ...(nextMarks && { markChanges }), ...(patch.positions && { positions: { ...savedPositions, ...patch.positions } }) });
   }
 
   function replay(direction: 'undo'|'redo') {
@@ -140,7 +160,7 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
     }
     const patch: BoardPatch = {};
     if (change.positions) {
-      const restored = { ...positions };
+      const restored = { ...savedPositions };
       for (const [id, rect] of Object.entries(change.positions)) {
         if (rect) restored[id] = rect;
         else delete restored[id];
@@ -153,13 +173,15 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
   }
 
   function selectImage(id: string, additive = false) {
-    const next = additive ? new Set(canvasSelection) : new Set<string>();
-    if (additive && next.has(id)) next.delete(id);
-    else next.add(id);
+    const resolved = pendingRects[id] ? id : candidatesByRun.get(id) ?? id;
+    const next = additive ? new Set(selection) : new Set<string>();
+    if (additive && next.has(resolved)) next.delete(resolved);
+    else if (moveRects[resolved]) next.add(resolved);
     setCanvasSelection(next);
     if (!additive) setMarks([]);
-    onActive(next.size === 1 ? Array.from(next)[0] : null);
-    if (next.has(id)) tiles.current.get(id)?.focus({ preventScroll: true });
+    const only = next.size === 1 ? next.values().next().value : undefined;
+    onActive(only && rects[only] ? only : null);
+    if (next.has(resolved)) tiles.current.get(resolved)?.focus({ preventScroll: true });
   }
 
   function editNewText(mark: BoardMark) {
@@ -169,10 +191,18 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
   }
 
   const gesture = useBoardGestures({
-    viewport: view, readCamera: navigation.read, tool, space, marks: annotations, positions: rects,
+    viewport: view, readCamera: navigation.read, tool, space, marks: annotations, positions: moveRects,
     onPreviewCamera: navigation.preview, onCommitCamera: navigation.commit,
-    imageSelection: canvasSelection, markSelection: marks,
-    onCommit: commit, onSelectImage: selectImage, onActive,
+    imageSelection: selection, markSelection: marks,
+    onCommit: patch => {
+      if (patch.positions) {
+        const moved = Object.fromEntries(Object.entries(patch.positions)
+          .filter(([id]) => moveRects[id] || candidatesByRun.has(id)));
+        patch = {...patch, positions: Object.keys(moved).length ? moved : undefined};
+      }
+      if (patch.positions || patch.markPoints || patch.annotations) commit(patch);
+    },
+    onSelectImage: selectImage, onActive,
     onErase: ids => {
       props.history.record(onDelete([], ids));
       setMarks(selected => selected.filter(id => !ids.includes(id)));
@@ -183,9 +213,10 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
       if (ids.length) view.current?.focus({ preventScroll: true });
     },
     onMarqueeImages: (ids, additive) => {
-      const next = additive ? new Set([...canvasSelection, ...ids]) : new Set(ids);
+      const next = additive ? new Set([...selection, ...ids]) : new Set(ids);
       setCanvasSelection(next);
-      onActive(next.size === 1 ? Array.from(next)[0] : null);
+      const only = next.size === 1 ? next.values().next().value : undefined;
+      onActive(only && rects[only] ? only : null);
       if (next.size) view.current?.focus({ preventScroll: true });
     },
     onNewText: editNewText,
@@ -194,7 +225,12 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
   const boardMarks = gesture.preview.marks ?? annotations;
   const displayMarks = noteDraft?.newMark ? [...boardMarks, noteDraft.newMark] : boardMarks;
   const sources = new Map(displayMarks.filter(mark => mark.metaphor?.kind === 'brief').map(mark => [mark.id, markRect(mark)]));
-  const boardRect = (id: string) => gesture.preview.positions?.[id] ?? rects[id];
+  function boardRect(id: string, generationId?: string) {
+    const saved = moveRects[id];
+    const preview = gesture.preview.positions?.[id];
+    const generation = generationId && gesture.preview.positions?.[generationId];
+    return preview ?? (saved && generation ? { ...saved, x: generation.x, y: generation.y } : saved);
+  }
 
   function safeBottom() {
     const node = view.current;
@@ -206,7 +242,7 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
 
   function locate(id: string, always = true) {
     const block = annotations.find(mark => mark.id === id);
-    const world = rects[id] ?? (block && markRect(block));
+    const world = moveRects[id] ?? (block && markRect(block));
     if (!world || !size.width) return;
     const current = navigation.read();
     const rect = toScreen(world, current);
@@ -225,13 +261,36 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
       return toWorld({ x: clientX - bounds.left, y: clientY - bounds.top }, navigation.read());
     },
     getImageRect(id) { return boardRect(id); },
+    getSelectedImages() {
+      return items.flatMap(item => {
+        if (!selection.has(item.id)) return [];
+        const rect = boardRect(item.id, item.generationId);
+        return rect ? [{ id: item.id, name: item.name, rect: { ...rect } }] : [];
+      });
+    },
+    selectImages(ids) {
+      const next = new Set(ids);
+      setCanvasSelection(next);
+      setMarks([]);
+      onActive(ids.length === 1 ? ids[0] : null);
+      requestAnimationFrame(() => {
+        const target = ids.length === 1 ? tiles.current.get(ids[0]) ?? view.current : view.current;
+        target?.focus({ preventScroll: true });
+      });
+    },
+    clearSelection() {
+      setCanvasSelection(new Set());
+      setMarks([]);
+      onActive(null);
+      view.current?.focus({ preventScroll: true });
+    },
     locate,
     placement() {
       const camera = navigation.read();
       return {
         view: {...toWorld({x: 72, y: 52}, camera), width: Math.max(1,size.width - 96)/camera.zoom,
           height: Math.max(1,safeBottom() - 72)/camera.zoom},
-        obstacles: [...Object.values(rects), ...jobs.map(job => job.rect)],
+        obstacles: [...Object.values(rects), ...jobs.map(job => boardRect(job.id) ?? job.rect)],
       };
     },
     locateGroup(ids) {
@@ -260,7 +319,7 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
     const over = bar.getBoundingClientRect().bottom - node.getBoundingClientRect().top + 12 - safeBottom();
     const current = navigation.read();
     if (over > 0) navigation.commit({ ...current, y: current.y - over });
-  }, [active, disabled, size.width, Boolean(onAnnotate), Boolean(onTogglePin)]);
+  }, [active, disabled, size.width, Boolean(onTogglePin)]);
 
   useEffect(() => {
     if (!flash) return;
@@ -330,7 +389,7 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
       }
       const selectedMarks = new Set(marks);
       const markIds = annotations.filter(mark => selectedMarks.has(mark.id)).map(mark => mark.id);
-      const imageIds = [...canvasSelection].filter(id => rects[id]);
+      const imageIds = [...selection].filter(id => rects[id]);
       if (imageIds.length || markIds.length) {
         event.preventDefault();
         props.history.record(onDelete(imageIds, markIds));
@@ -348,7 +407,7 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
     if (key === '-') { event.preventDefault(); changeZoom(navigation.read().zoom / 1.25); return; }
     if (key === '0') { event.preventDefault(); navigation.commit(DEFAULT_CAMERA); return; }
     const direction = { arrowleft: [-1, 0], arrowright: [1, 0], arrowup: [0, -1], arrowdown: [0, 1] }[key];
-    if (direction && !element.closest('button:not([data-board-image], [data-board-resize], [data-board-metaphor])')) {
+    if (direction && !element.closest('button:not([data-board-image], [data-board-resize], [data-board-metaphor], [data-board-pending-job])')) {
       event.preventDefault();
       const step = event.shiftKey ? 10 : 2;
       const [dx, dy] = direction.map(value => value * step);
@@ -357,11 +416,11 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
         commit({ markPoints: { [metaphor.id]: metaphor.points.map(point => ({x:point.x+dx,y:point.y+dy})) } });
         return;
       }
-      const id = element.dataset.boardImage ?? element.dataset.boardResize;
-      const rect = id ? rects[id] : undefined;
+      const id = element.dataset.boardImage ?? element.dataset.boardResize ?? element.dataset.boardPendingJob;
+      const rect = id ? moveRects[id] : undefined;
       if (id && rect) {
         const width = Math.max(32, rect.width + dx + dy);
-        const update = event.altKey || element.dataset.boardResize
+        const update = !pendingRects[id] && (event.altKey || element.dataset.boardResize)
           ? { ...rect, width, height: rect.height * width / rect.width }
           : { ...rect, x: rect.x + dx, y: rect.y + dy };
         commit({ positions: { [id]: update } });
@@ -382,17 +441,14 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
     view.current?.focus({ preventScroll: true });
   }
 
-  const selectedImages = useMemo(
-    () => items.filter(item => rects[item.id] && canvasSelection.has(item.id)),
-    [items, rects, canvasSelection],
-  );
+  const selectedImages = items.filter(item => selection.has(item.id));
   const selectedIds = selectedImages.map(item => item.id);
   const unattachedSelected = selectedIds.filter(id => !attachments.includes(id));
   const groupBounds = useMemo(() => {
     if (selectedImages.length < 2) return null;
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const item of selectedImages) {
-      const world = boardRect(item.id);
+      const world = boardRect(item.id, item.generationId);
       if (!world) continue;
       const r = toScreen(world, camera);
       if (r.x < minX) minX = r.x;
@@ -452,16 +508,17 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
   >
     <div className="board-content" ref={content}>
     {items.filter(item => boardRect(item.id)).map(item => {
-      const rect = toScreen(boardRect(item.id)!, camera);
+      const rect = toScreen(boardRect(item.id, item.generationId)!, camera);
       const index = attachments.indexOf(item.id);
       const inPrompt = index >= 0;
-      const selected = canvasSelection.has(item.id);
+      const selected = selection.has(item.id);
       const isActive = item.id === active && selected && selectedImages.length === 1 && !disabled;
       const needsReview = item.needsReview ?? 0;
       const unavailable = item.reviewStatus === 'failed';
       const pending = item.reviewStatus === 'pending';
-      const reviewLabel = pending ? 'Checking…' : unavailable ? 'Review unavailable' : needsReview ? `${needsReview} to look at` : 'Checks passed';
-      const toolbarHalf = Math.min(size.width - 16, (item.candidate ? 286 : 142) + (onAnnotate ? 102 : 0) + (onTogglePin ? 30 : 0)) / 2;
+      const reviewState = pending ? 'pending' : unavailable ? 'unavailable' : needsReview ? 'warn' : 'pass';
+      const reviewStatus = pending ? 'Checking against your style' : unavailable ? 'Checks unavailable' : needsReview ? `${needsReview} ${needsReview === 1 ? 'check' : 'checks'} to look at` : 'All checks passed';
+      const toolbarHalf = Math.min(size.width - 16, (item.candidate ? 104 : 0) + 70 + (onTogglePin ? 30 : 0) + 8) / 2;
       const ctxLeft = clamp(rect.width / 2, 8 + toolbarHalf - rect.x, size.width - 8 - toolbarHalf - rect.x);
       const label = item.name + (inPrompt ? `, image ${index + 1}` : '');
       return <div className={`tile board-tile${selected ? ' sel' : ''}${isActive ? ' active' : ''}${highlighted === item.id ? ' hl' : ''}${flash === item.id ? ' flash' : ''}`}
@@ -492,30 +549,47 @@ export const Board = forwardRef<BoardHandle, BoardProps>(function Board(props, r
         {item.candidate && !item.seen && <span className="dot" role="img" aria-label="New result" data-tip="New result" />}
         {pinned.has(item.id) && <span className="board-pinned-mark" role="img" aria-label="Pinned" data-tip="Pinned"><PinIcon /></span>}
         {isActive && <div className="ctx image-actions" role="toolbar" aria-label={item.name} data-tile={item.id} style={{ left: ctxLeft, maxWidth: Math.max(0, size.width - 16) }}>
-          {item.candidate && <button type="button" className={`btn lead${needsReview || unavailable ? ' warn' : ''}`} onClick={() => onReview(item.id)}>
-            <Icon name={pending ? 'doc' : needsReview || unavailable ? 'alertCircle' : 'checkCircle'} />
-            {reviewLabel}
+          {item.candidate && <button type="button" className="btn lead review-action" data-review={reviewState}
+            aria-label={`Review, ${reviewStatus}`} data-tip={reviewStatus} onClick={() => onReview(item.id)}>
+            <Icon name="eye" />Review
+            <span className="review-status" aria-hidden="true">
+              {reviewState === 'pass' ? <Icon name="check" /> : reviewState === 'pending' ? <span className="review-spinner" /> : reviewState === 'warn' ? needsReview : '!'}
+            </span>
           </button>}
-          <button type="button" className="btn lead" onClick={() => onEdit(item.id)}>
-            <Icon name="brush" />Edit area
+          <button type="button" className="btn lead" data-tip="Paint an area to change, or sketch notes" onClick={() => onEdit(item.id)}>
+            <Icon name="brush" />Edit
           </button>
-          {onAnnotate && <button type="button" className="btn lead" onClick={() => onAnnotate(item.id)}>
-            <Icon name="pen" />Annotate
-          </button>}
           {onTogglePin && <button type="button" className="btn icon" aria-pressed={pinned.has(item.id)}
             aria-label={`${pinned.has(item.id) ? 'Unpin' : 'Pin'} ${item.name}`} data-tip={pinned.has(item.id) ? 'Unpin image' : 'Pin image'}
             onClick={() => onTogglePin(item.id)}><PinIcon /></button>}
-          <button type="button" className="btn icon" aria-label="Rename image" data-tip="Rename image"
-            onClick={event => onRename(item.id, event.currentTarget)}><Icon name="pen" /></button>
         </div>}
         {selected && tool === 'select' && <button type="button" className="board-resize" data-board-resize={item.id} aria-label={`Resize ${item.name}`} data-tip="Resize (arrow keys)" />}
       </div>;
     })}
     {jobs.map(job => {
       const pending = job.status === 'pending';
-      return <div key={job.id} className="board-job-tile" data-board-job={job.id} style={boxStyle(toScreen(job.rect, camera))}>
+      const selected = pending && selection.has(job.id);
+      const rect = pending ? boardRect(job.id) ?? job.rect : job.rect;
+      return <div key={job.id} className={selected ? 'board-job-tile board-job-selected' : 'board-job-tile'}
+        data-board-job={job.id} style={boxStyle(toScreen(rect, camera))}>
         <button type="button" className={pending ? 'board-job board-job-pending' : 'board-job'} title={pending ? undefined : job.status}
-        aria-label={pending ? `Pending image: ${job.label}` : undefined} aria-busy={pending || undefined} onClick={job.onOpen}>
+          ref={element => {
+            if (element && pending) tiles.current.set(job.id, element);
+            else tiles.current.delete(job.id);
+          }}
+          data-board-pending-job={pending ? job.id : undefined}
+          aria-pressed={pending ? selected : undefined}
+          aria-label={pending ? `Pending image: ${job.label}` : undefined} aria-busy={pending || undefined}
+          onFocus={pending ? event => {
+            pendingFocus.current = {id: job.id, tile: event.currentTarget};
+            if (event.currentTarget.matches(':focus-visible')) locate(job.id, false);
+          } : undefined}
+          onBlur={pending ? event => {
+            if (event.relatedTarget && pendingFocus.current?.tile === event.currentTarget) pendingFocus.current = null;
+          } : undefined}
+          onClick={pending ? event => {
+            if (event.detail === 0) selectImage(job.id, event.shiftKey);
+          } : job.onOpen}>
         {pending ? <PendingHalftone /> : <><Icon name="doc" /><span>{job.label}</span><small>{job.status}</small></>}
         </button>
         {job.onDelete && <button type="button" className="btn icon board-job-delete" aria-label={`Remove ${job.label} from canvas`}

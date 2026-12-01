@@ -34,6 +34,68 @@ test('one exploration serves concurrent callers and survives service recreation'
   await assert.rejects(service.explore({...draft,context:'Changed brief'}),/different brief/)
 })
 
+test('stopping a metaphor suppresses late and out-of-order replies across service recreation',async()=>{
+  let calls=0,finish,signal
+  const store=fakeStore(),runtime={engine:{exploreMetaphors(_request,abortSignal) {
+    calls++
+    signal=abortSignal
+    return new Promise(resolve=>{finish=resolve})
+  }}}
+  const service=createMetaphors(store,runtime)
+  const halted=assert.rejects(service.explore(draft),/stopped/i)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(service.stop(draft.id),{stopped:true})
+  await halted
+  assert.equal(signal.aborted,true)
+  finish({options})
+  const late={...draft,id:'late-submit'}
+  service.stop(late.id)
+  const reopened=createMetaphors(store,runtime)
+  await assert.rejects(reopened.explore(draft),/stopped/i)
+  await assert.rejects(reopened.explore(late),/stopped/i)
+  assert.equal(calls,1)
+})
+
+test('stopping one metaphor leaves a shared headline available to another request',async()=>{
+  let finish,headlineCalls=0,directionCalls=0,headlineSignal
+  const store=fakeStore(),runtime={engine:{
+    extractMetaphorHeadline(_source,signal) {
+      headlineCalls++
+      headlineSignal=signal
+      return new Promise(resolve=>{finish=resolve})
+    },
+    async exploreMetaphors() { directionCalls++; return {options} },
+  }}
+  const service=createMetaphors(store,runtime)
+  const halted=assert.rejects(service.explore(draft),/stopped/i)
+  const other=service.explore({...draft,id:'other-metaphor'})
+  await new Promise(resolve=>setImmediate(resolve))
+  service.stop(draft.id)
+  await halted
+  assert.equal(headlineSignal.aborted,false)
+  finish({headline:'A helper receives only what they need.'})
+  assert.deepEqual(await other,{options})
+  assert.equal(headlineCalls,1)
+  assert.equal(directionCalls,1)
+})
+
+test('stopping the last metaphor aborts the editor pass and starts no art direction',async t=>{
+  let transport
+  t.mock.method(globalThis,'fetch',async(_url,{signal})=>{
+    assert.equal(transport,undefined)
+    transport=signal
+    return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
+  })
+  const service=createMetaphors(fakeStore(),{engine:openAIProviders('test-only')})
+  const outcome=assert.rejects(service.explore(draft),/stopped/i)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.ok(transport)
+  service.stop(draft.id)
+  await outcome
+  assert.equal(transport.aborted,true)
+  assert.equal(service.busy,false)
+})
+
 test('refinement receives original context, selected option and feedback and returns one option',async()=>{
   let received
   const service=createMetaphors(fakeStore(),{engine:{exploreMetaphors:async input=>{received=input;return {options:[options[0]]}}}})
@@ -61,81 +123,126 @@ test('metadata validation accepts drafts/history and rejects malformed imported 
   assert.equal(validMetaphorMetadata({kind:'brief',title:'Brief',context:'Context',request:{id:'bad / id',fingerprint:'draft'}}),false)
 })
 
-test('the provider receives the scene and revision guidance with the literal request payloads',async t=>{
+test('only the editor reads the full article and the saved headline drives fresh additions and refinements',async t=>{
   const requests=[]
-  const comparison={
-    id:'comparison-1',
-    context:'  The shortcut takes less time than the detour.\nTravel times vary with the weather.  ',
-    option:{
-      title:'Two routes',
-      scene:'One path crosses a footbridge while a longer path follows the bank past markers and benches.',
-      meaning:'Both paths reach the same place, but the bridge is a shortcut.',
-      caveat:'Neither route has a guaranteed travel time.',
-    },
-    feedback:'  Keep both routes and their shared destination.\nRemove the markers and benches.  ',
+  const source={
+    ...draft,
+    context:'  Give a helper just the information needed for one task.\nAn expiry timer is counted from when access starts.  ',
   }
-  const revisedComparison={...comparison.option,scene:'A footbridge and a longer path along the bank lead to the same gate.'}
+  const headline='Give a helper only the information needed for the job.'
+  const excluded={...options[0],meaning:'A tangential explanation about the expiry timer.'}
+  const append={...source,id:'append-1',count:1,exclusions:[excluded,...options.slice(1)]}
+  const refined={...refinement,context:source.context,feedback:'  Keep the handoff.\nRemove the guard and ledger.  '}
   const appended={...options[2],title:'One open drawer',scene:'One drawer opens in a locked cabinet.'}
-  const append={...draft,id:'append-1',count:1,exclusions:options}
-  const replies=[{options},{options:[revisedComparison]},{options:[appended]}]
+  const replies=[{headline},{options},{options:[appended]},{options:[options[0]]}]
   t.mock.method(globalThis,'fetch',async(url,init)=>{
     assert.equal(url,'https://api.openai.com/v1/responses')
+    const request=JSON.parse(init.body)
     const reply=replies[requests.length]
-    requests.push(JSON.parse(init.body))
+    requests.push(request)
     assert.ok(reply,'Unexpected extra provider call')
+    assert.equal(request.text.format.name,reply.headline?'metaphor_headline':'metaphor_options')
     return Response.json({output:[{content:[{type:'output_text',text:JSON.stringify(reply)}]}]})
   })
   const dir=mkdtempSync(join(tmpdir(),'charcoal-metaphors-'))
   const runtime={engine:openAIProviders('test-only','lightweight-review-model')}
   assert.equal(runtime.engine.reviewer.model,'lightweight-review-model')
   assert.deepEqual(runtime.engine.metaphor,{model:'gpt-6.2-sol',reasoningEffort:'high'})
-  const readOptions=async()=>{
-    const store=openStore(dir)
-    try {
-      const service=createMetaphors(store,runtime)
-      assert.deepEqual(await service.explore(draft),replies[0])
-      assert.deepEqual(await service.explore(comparison),replies[1])
-      assert.deepEqual(await service.explore(append),replies[2])
-    } finally {
-      store.close()
-    }
-  }
+  let store=openStore(dir)
   try {
-    await readOptions()
-    await readOptions()
+    assert.deepEqual(await createMetaphors(store,runtime).explore(source),{options})
+    store.close()
+    store=openStore(dir)
+    const service=createMetaphors(store,runtime)
+    assert.deepEqual(await service.explore({...source,cacheOnly:true}),{options})
+    assert.deepEqual(await service.explore(append),{options:[appended]})
+    assert.deepEqual(await service.explore(refined),{options:[options[0]]})
   } finally {
+    store.close()
     rmSync(dir,{recursive:true,force:true})
   }
 
-  assert.equal(requests.length,3)
+  assert.equal(requests.length,4)
+  const userText=body=>body.input[0].content.map(part=>part.text).join('\n')
+  const [editor,...artDirections]=requests
+  assert.ok(userText(editor).includes(source.context),'the editor gets the exact article')
   for(const body of requests) {
-    assert.equal(body.model,'gpt-6.2-sol','exploration and refinement use the dedicated creative model')
+    assert.equal(body.model,'gpt-6.2-sol')
     assert.deepEqual(body.reasoning,{effort:'high'})
+  }
+  for(const body of artDirections) {
     assert.deepEqual(body.text.format,metaphorFormat)
     assert.equal(body.instructions,METAPHOR_INSTRUCTION)
-    assert.match(body.instructions,/one core abstract relationship/i)
     assert.match(body.instructions,/thumbnail size/)
-    assert.match(body.instructions,/one short sentence by default/)
-    assert.match(body.instructions,/without its title/)
-    assert.match(body.instructions,/supporting facts.*meaning/i)
-    assert.match(body.instructions,/smallest visible change/)
-    assert.match(body.instructions,/preserve.*comparisons/i)
-    assert.match(body.instructions,/asks for a new metaphor.*different familiar situation/i)
-    assert.match(body.instructions,/source material/)
-    assert.match(body.instructions,/unsupported/)
-    const [{role,content}]=body.input
-    assert.equal(role,'user')
-    assert.equal(content.length,1)
-    assert.equal(content[0].type,'input_text')
+    assert.ok(userText(body).includes(headline))
+    assert.doesNotMatch(userText(body),/expiry timer/)
   }
-  assert.equal(requests[0].input[0].content[0].text,`Return exactly 3 options.\nContext:\n${draft.context}`)
-  assert.equal(requests[1].input[0].content[0].text,
-    `Return exactly 1 option.\nContext:\n${comparison.context}\nSelected metaphor:\n${JSON.stringify(comparison.option)}\nArt director feedback:\n${comparison.feedback}`)
-  const appendRequest=requests[2].input[0].content[0].text
-  assert.match(appendRequest,/^Return exactly 1 option/)
-  assert.match(appendRequest,/Add one new analogy/)
-  assert.ok(appendRequest.includes(JSON.stringify(options)))
-  assert.match(METAPHOR_INSTRUCTION,/Avoid conceptual repeats/)
+  assert.match(userText(artDirections[0]),/exactly 3 options/)
+  assert.match(userText(artDirections[1]),/exactly 1 option/)
+  for(const option of options) {
+    assert.ok(userText(artDirections[1]).includes(option.scene))
+    assert.ok(!userText(artDirections[1]).includes(option.meaning))
+  }
+  assert.ok(userText(artDirections[2]).includes(refined.option.scene))
+  assert.ok(userText(artDirections[2]).includes(refined.feedback),'the refinement gets exact feedback')
+})
+
+test('an invalid headline never reaches the art director and its receipt is not retried',async t=>{
+  const requests=[]
+  t.mock.method(globalThis,'fetch',async(_url,init)=>{
+    requests.push(JSON.parse(init.body).text.format.name)
+    return Response.json({output:[{content:[{type:'output_text',text:JSON.stringify({headline:'An opening.\nAn unrelated point.'})}]}]})
+  })
+  const service=createMetaphors(fakeStore(),{engine:openAIProviders('test-only')})
+  await assert.rejects(service.explore(draft),/single headline/)
+  await assert.rejects(service.explore({...draft,cacheOnly:true}),/single headline/)
+  assert.deepEqual(requests,['metaphor_headline'])
+})
+
+test('replacing the provider during extraction stops art direction until a new request',async()=>{
+  let startEditor,finishEditor
+  const started=new Promise(resolve=>{startEditor=resolve})
+  const editor=new Promise(resolve=>{finishEditor=resolve})
+  const runtime={engine:{
+    extractMetaphorHeadline:()=>{startEditor();return editor},
+    exploreMetaphors:async()=>({options}),
+  }}
+  const service=createMetaphors(fakeStore(),runtime)
+  const first=service.explore(draft)
+  await started
+  const headline='A helper receives only the information needed for the job.'
+  runtime.engine={
+    extractMetaphorHeadline:async()=>assert.fail('The completed headline should be reused'),
+    exploreMetaphors:async input=>{assert.equal(input.headline,headline);return {options}},
+  }
+  finishEditor({headline})
+  await assert.rejects(first,/provider changed/i)
+  assert.deepEqual(await service.explore({...draft,id:'request-2'}),{options})
+})
+
+test('simultaneous requests with identical context share one headline within a board',async()=>{
+  const headlines=[]
+  const directions=[]
+  let finishHeadline
+  const editor=new Promise(resolve=>{finishHeadline=resolve})
+  const runtime={engine:{
+    extractMetaphorHeadline:async context=>{headlines.push(context);return editor},
+    exploreMetaphors:async direction=>{
+      directions.push(direction.headline)
+      return {options}
+    },
+  }}
+  const service=createMetaphors(fakeStore(),runtime)
+  const requests=[service.explore(draft),service.explore({...draft,id:'request-2'})]
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(headlines,[draft.context])
+  const headline='Give a helper only what they need for the task.'
+  finishHeadline({headline})
+  assert.deepEqual(await Promise.all(requests),[{options},{options}])
+  assert.deepEqual(directions,[headline,headline])
+
+  await createMetaphors(fakeStore(),runtime).explore(draft)
+  assert.deepEqual(headlines,[draft.context,draft.context])
 })
 
 test('a pre-revision cached result replays after reopening without a provider call',async()=>{

@@ -1,11 +1,11 @@
 # Metaphor Explorer quality rubric
 
-Exploration and refinement use `gpt-6.2-sol` with high reasoning effort, independently of the review model. Both receive the source context verbatim. Refinement also receives the selected option and exact feedback. Provider-request tests cover those inputs and the four output fields. Scene quality takes editorial judgement.
+The editor reads the complete source and extracts one plain-language claim for the lead illustration. Charcoal saves the claim for that source on the board and passes it to the art director. Additions use prior scenes as exclusions. Refinement uses the selected title, scene, and exact feedback. Both passes use `gpt-6.2-sol` with high reasoning effort.
 
 - **One relationship.** Pick one action or comparison that carries the source's main idea. Keep enough subjects to make it faithful and clear.
 - **A thumbnail read.** Write the shortest faithful scene, usually one short sentence. Picture it without the title. Remove each prop or mechanism the picture can lose and still read at a glance.
 - **Three distinct analogies.** Look for everyday situations in which that same relationship is already visible. Give each option a different way to show it.
-- **Room to compose.** Describe visible subjects and action in the scene. Use the meaning for the source connection and relevant supporting facts, and the caveat for limitations or misleading implications. Leave art direction open unless requested.
+- **Room to compose.** Describe visible subjects and action in the scene. Use one sentence to connect the scene to the claim. Use the caveat for a material mismatch. Leave rendering choices open unless requested.
 - **A focused revision.** Make the smallest visible change that answers the feedback. Keep accepted elements and comparisons. When asked for a different metaphor, use a new familiar situation that carries the same relationship.
 
 ## Illustrative examples

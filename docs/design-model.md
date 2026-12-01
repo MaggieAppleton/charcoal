@@ -6,8 +6,8 @@ mockup remains authoritative for visual values.
 | Object | Purpose | State and actions | Lifetime |
 | --- | --- | --- | --- |
 | Canvas image | Arrange illustration material | Place, attach, move, resize, remove, undo | Saved with its board |
-| Run tile | Locate a pending or unsuccessful generation | Open record; remove failed or interrupted tile; undo | Visible until resolved or removed |
-| Run record | Retain a generation's request and outcome | Inspect, retry, open results | Retained when its tile is removed |
+| Run tile | Locate a pending or unsuccessful generation | Select and move a pending tile; open record; remove a failed or interrupted tile; undo | Visible until resolved or removed |
+| Run record | Retain a generation's request and outcome | Inspect, retry failures, open results | Retained when its tile is removed |
 
 Canvas objects occupy the base plane. Existing floating controls remain above it;
 run details use the existing dialog. Each board can contain many images and runs,
@@ -16,7 +16,8 @@ navigated through pan/zoom and the Runs index. Removing a tile frees its canvas 
 The familiar trash icon belongs at the tile's top right with the existing compact
 button and tooltip. It stays visible on touch and narrow screens. Hover, press and
 focus reuse shared button treatments. Delete and Backspace remove the focused tile;
-focus then returns to the canvas. Pending generations have no removal action.
+focus then returns to the canvas. Pending tiles use the canvas selection and
+move gestures. Their completed images inherit the positions the artist chose.
 
 Removal happens immediately and shares canvas Undo/Redo. Visibility is saved in
 the workspace, so reload and project export preserve it without erasing history.
@@ -93,7 +94,21 @@ Removing a canvas image does not remove its pin or underlying asset.
 The send control acknowledges locally while saves and planning are pending.
 The typed prompt and linked blocks remain editable after submission. Batches
 persist request IDs before dispatch, allowing an interrupted acknowledgement to
-reuse IDs. An unchanged pending draft cannot be submitted again.
+reuse IDs. Once the request is saved and Send is ready again, the artist can
+send another batch while earlier batches are planning or rendering. Even an
+intentional repeat of the same prompt gets its own request IDs. The short Send
+confirmation guards against accidental repeats. Up to two image requests run
+concurrently across all boards, with additional requests queued in order.
+
+The composer activity control reveals Stop on hover and keyboard focus, with
+the action visible on touch. Stop applies to the latest unfinished request. Completed
+images and existing metaphor cards stay on the canvas. Unfinished image tiles
+clear when the stop is acknowledged, and late results stay out of the board.
+
+Generation captures the usable viewport at Send. Charcoal favours visible free
+space near the working area and falls back to the closest clear spot if the
+viewport is full. The saved viewport stays the placement anchor while a
+metaphor request is running.
 
 
 ## Metaphor exploration

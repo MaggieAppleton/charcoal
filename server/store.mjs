@@ -3,6 +3,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import { extname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { assetIdIsValid, assetName, decodeRgba, imageError, imageFormat, normalizedSize } from './assets.mjs';
+import { imageBatches, withImageBatches } from '../src/image-submissions.js';
 
 const PROJECT_FORMAT = 'charcoal-project';
 const VERSION = 1;
@@ -174,6 +175,11 @@ export function openStore(dataDir) {
     return row ? publicAsset(row) : undefined;
   }
 
+  function assetHashes(id) {
+    const row = assetIdIsValid(id) && statements.getAsset.get(id);
+    return row ? { originalHash: row.originalHash, normalizedHash: row.normalizedHash } : undefined;
+  }
+
   function renameAsset(id, name) {
     const value = typeof name === 'string' ? name.trim() : '';
     if (!value || !value.isWellFormed() || value !== assetName(value)) {
@@ -193,6 +199,24 @@ export function openStore(dataDir) {
     if (variant !== 'normalized') throw imageError('Unknown image variant.');
     const pngName = (asset.name.replace(/\.[^.]+$/, '') || asset.name) + '.png';
     return { bytes: readFileSync(join(imageDir, asset.normalizedHash)), mime: 'image/png', name: pngName };
+  }
+
+  function readAssetEntry(id) {
+    const asset = assetIdIsValid(id) && statements.getAsset.get(id);
+    if (!asset) return undefined;
+    try {
+      return {
+        name: asset.name,
+        width: asset.width,
+        height: asset.height,
+        mime: asset.mime,
+        original: readFileSync(join(imageDir, asset.originalHash)),
+        normalized: readFileSync(join(imageDir, asset.normalizedHash)),
+      };
+    } catch (error) {
+      if (error?.code === 'ENOENT') return undefined;
+      throw error;
+    }
   }
 
   function exportProject() {
@@ -242,10 +266,11 @@ export function openStore(dataDir) {
         checked.add(asset.normalizedHash);
       }
     }
-    const workspace = bundle.workspace?.pendingSubmission
-      ? {...bundle.workspace, pendingSubmission: {...bundle.workspace.pendingSubmission, recoveryOnly: true}}
+    await validate?.({ workspace: bundle.workspace, runs: bundle.runs, assets: bundle.assets.map(publicAsset) });
+    const batches = imageBatches(bundle.workspace);
+    const workspace = batches.length
+      ? withImageBatches(bundle.workspace, batches.map(batch=>({...batch,recoveryOnly:true})))
       : bundle.workspace;
-    await validate?.({ workspace, runs: bundle.runs, assets: bundle.assets.map(publicAsset) });
     const receipts = new Map();
     for (const run of get('runs', [])) {
       const saved = get('run-receipt:' + run.id, null);
@@ -259,7 +284,7 @@ export function openStore(dataDir) {
     // A snapshot may already have been marked interrupted on another board.
     // Reconcile it (including image checks) before jobs.recovery marks it again.
     const recoveryIds = bundle.runs.filter(needsRunRecovery).map(run => run.id);
-    for (const id of new Set([...recoveryIds, ...(workspace?.pendingSubmission?.ids ?? [])])) {
+    for (const id of new Set([...recoveryIds, ...batches.flatMap(batch=>batch.ids)])) {
       const receipt = receipts.get(id) ?? get('run-receipt:' + id, null);
       // Even a missing run may have reached the source board's provider.
       if (!receipt) receipts.set(id, true);
@@ -298,15 +323,14 @@ export function openStore(dataDir) {
 
   // Older stores only marked the workspace. Keep those ambiguous IDs reserved
   // even if a later save or a different project replaces that workspace.
-  const previousBatch = get('workspace', null)?.pendingSubmission;
-  if (previousBatch?.recoveryOnly) {
+  for (const previousBatch of imageBatches(get('workspace', null)).filter(batch=>batch.recoveryOnly)) {
     for (const id of previousBatch.ids) {
       if (!get('run-receipt:' + id, null)) set('run-receipt:' + id, true);
     }
   }
 
   return {
-    get, set, getAsset, putAsset, renameAsset, readAsset, exportProject, importProject,
+    get, set, getAsset, assetHashes, putAsset, renameAsset, readAsset, readAssetEntry, exportProject, importProject,
     listAssets: () => statements.listAssets.all().map(publicAsset),
     close: () => db.close(),
   };

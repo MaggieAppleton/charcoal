@@ -76,6 +76,7 @@
 .board-tile:focus-within .board-resize,
 .board-tile .board-resize:focus-visible { opacity: 1; }
 .board-job-tile { position: absolute; }
+.board-job-selected { outline: 2px solid var(--ink); outline-offset: 2px; border-radius: 3px; }
 .board-job-tile .board-job-delete { position: absolute; top: 4px; right: 4px; background: var(--surface); box-shadow: var(--shadow-control); }
 .board-job {
   position: absolute;
@@ -101,6 +102,10 @@
 .board-job > svg { width: 16px; height: 16px; }
 .board-job small { font-size: 12px; line-height: 16px; }
 .board-job-pending, .board-job-pending:hover { padding: 0; border: 0; background: #ededed; }
+.board-canvas[data-tool=select] .board-job-pending { cursor: grab; }
+.board-canvas[data-tool=select] .board-job-pending:active { cursor: grabbing; }
+.board-canvas:not([data-tool=select]) .board-job-pending { cursor: inherit; }
+.board-job-pending:focus-visible { outline-offset: 7px; }
 .board-job-halftone { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .board-drawings { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; color: var(--ink); }
 .board-drawings g { fill: none; stroke: currentColor; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }

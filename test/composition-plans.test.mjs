@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto'
 import {createCompositionPlans,validatePlan} from '../server/composition-plans.mjs'
 import {renderComposition} from '../src/composition-plan.js'
 import {openAIProviders} from '../server/providers.mjs'
+import {createJobs} from '../server/jobs.mjs'
 
 const plan={alternatives:[
   {title:'Inside the fortress',viewpoint:'Inside looking out',framing:'Tight on the opening',layout:'Hatch at left, receiving hand at right',values:'Small bright hatch in a dark interior',direction:'Show the pebble entering from outside; keep the pencil style.',renderPrompt:'Draw the exchange looking from inside the opening, in the pencil style.'},
@@ -72,6 +73,27 @@ test('one shared plan is reused for simultaneous requests and after reload',asyn
   assert.equal(calls,1)
   assert.equal(planner.busy,false)
   await assert.rejects(planner.create({...input,prompt:'A different brief'}),/different brief/)
+})
+
+test('stopping a batch during planning aborts its request and reserves the batch on reopen',async()=>{
+  let finish, calls=0, signal
+  const saved=store(), runtime={engine:{planCompositions(_brief,_images,abortSignal) {
+    calls++
+    signal=abortSignal
+    return new Promise(resolve=>{finish=resolve})
+  }}}
+  const planner=createCompositionPlans(saved,runtime)
+  const active=assert.rejects(planner.create(input),/stopped/i)
+  await new Promise(resolve=>setImmediate(resolve))
+  createJobs(saved,runtime).stop([input.id])
+  planner.stop(input.id)
+  await active
+  assert.equal(signal.aborted,true)
+  finish(plan)
+  const reopened=createCompositionPlans(saved,runtime)
+  await assert.rejects(reopened.create(input),/stopped/i)
+  assert.equal(reopened.recover(input.id),null)
+  assert.equal(calls,1)
 })
 
 test('duplicate layouts, missing alternatives and malformed plans fail before rendering',()=>{
@@ -230,6 +252,19 @@ test('recovery reads the original plan without dispatch and checks accepted assi
   saved.set('runs',[{id:input.id,prompt:renderComposition(input.prompt,plan,1)}])
   assert.equal(planner.recover(input.id),null)
   assert.equal(calls,0)
+})
+
+test('an earlier batch can recover saved assignments after a second batch is accepted',async()=>{
+  const saved=store()
+  const ids=[input.id,'first-remaining']
+  let calls=0
+  const planner=createCompositionPlans(saved,{engine:{planCompositions:()=>{calls++;return plan}}})
+  await planner.create(input)
+  saved.set('workspace',{earlierSubmissions:[{ids}],pendingSubmission:{ids:['second-batch','second-remaining']}})
+  saved.set('runs',[{id:input.id,prompt:renderComposition(input.prompt,plan,0)}])
+  assert.deepEqual(planner.recover(input.id),plan)
+  assert.equal(planner.recover('second-batch'),null)
+  assert.equal(calls,1)
 })
 
 test('the planner can return a faithful render brief longer than 4,000 characters',async()=>{

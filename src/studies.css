@@ -7,3 +7,7 @@
 .study-hint { margin: 4px 8px 8px; color: var(--muted); font: 400 13px/20px var(--font); }
 
 .study-mode .seg { flex-wrap: wrap; }
+.study-mode .seg button[data-suggested] { position: relative; }
+.study-mode .seg button[data-suggested]::after {
+  content: ''; position: absolute; top: 3px; right: 3px; width: 4px; height: 4px; border-radius: 50%; background: var(--new);
+}

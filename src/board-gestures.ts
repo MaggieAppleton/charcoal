@@ -16,7 +16,7 @@ export type BoardPatch = {
 
 type Gesture =
   | { kind: 'pan'; original: Camera }
-  | { kind: 'move'; image?: string; mark?: string; images: string[]; marks: string[] }
+  | { kind: 'move'; image?: string; mark?: string; origins: Record<string, Rect>; marks: string[] }
   | { kind: 'resize'; image: string }
   | { kind: 'marquee' }
   | { kind: 'erase'; ids: Set<string> }
@@ -71,13 +71,14 @@ function selectGesture(
   const mark = card ? opts.marks.find(item => item.id === card) : opts.marks.findLast(item => hitMark(item, point, 6 / camera.zoom));
   if (mark) return {
     kind: 'move', mark: mark.id,
-    images: opts.markSelection.includes(mark.id) ? selected : [],
+    origins: Object.fromEntries((opts.markSelection.includes(mark.id) ? selected : []).map(id => [id, opts.positions[id]])),
     marks: opts.markSelection.includes(mark.id) ? opts.markSelection : [mark.id],
   };
-  const image = (element.closest('[data-board-image]') as HTMLElement | null)?.dataset.boardImage;
-  if (image) return {
+  const tile = element.closest<HTMLElement>('[data-board-image], [data-board-pending-job]');
+  const image = tile?.dataset.boardImage ?? tile?.dataset.boardPendingJob;
+  if (image && opts.positions[image]) return {
     kind: 'move', image,
-    images: selected.includes(image) ? selected : [image],
+    origins: Object.fromEntries((selected.includes(image) ? selected : [image]).map(id => [id, opts.positions[id]])),
     marks: shift || selected.includes(image) ? opts.markSelection : [],
   };
   return { kind: 'marquee' };
@@ -131,9 +132,8 @@ function gesturePreview(active: PointerGesture, screen: Point, opts: Options): P
     case 'move': {
       if (!moved) return {};
       const positions: Record<string, Rect> = {};
-      for (const id of gesture.images) {
-        const rect = opts.positions[id];
-        if (rect) positions[id] = { ...rect, x: rect.x + dx, y: rect.y + dy };
+      for (const [id, rect] of Object.entries(gesture.origins)) {
+        positions[id] = { ...rect, x: rect.x + dx, y: rect.y + dy };
       }
       return {
         positions,
@@ -184,7 +184,7 @@ export function useBoardGestures(options: Options) {
   function onPointerDown(event: PointerEvent<HTMLDivElement>) {
     if (event.button !== 0 && event.button !== 1) return;
     const element = event.target as Element;
-    if (element.closest('button:not([data-board-image], [data-board-resize], [data-board-metaphor]), textarea, input, .board-job, .ctx')) return;
+    if (element.closest('button:not([data-board-image], [data-board-resize], [data-board-metaphor], [data-board-pending-job]), textarea, input, .ctx')) return;
     const screen = clientPoint(event);
     if (event.pointerType === 'touch') {
       contacts.current.set(event.pointerId, screen);
