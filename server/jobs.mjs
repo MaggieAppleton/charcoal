@@ -2,19 +2,36 @@ import {readAsset, importAsset} from './assets.mjs'
 import {isFocalArea, prepareRegional, unframe} from './pixels.mjs'
 import {promptParts, SIZES} from '../src/request.js'
 import {MAX_RUN_PROMPT_LENGTH} from '../src/composition-plan.js'
+import {runStopKey} from './stop.mjs'
 
-// All boards share a runtime: only one image request may be in flight.
+// All boards share the same two rendering slots and FIFO.
 const generationQueues = new WeakMap()
-async function generationSlot(runtime) {
-  const previous = generationQueues.get(runtime) ?? Promise.resolve()
-  let release
-  const current = new Promise(resolve => { release = resolve })
-  generationQueues.set(runtime,current)
-  await previous
-  return () => {
-    if (generationQueues.get(runtime) === current) generationQueues.delete(runtime)
-    release()
-  }
+function generationSlot(runtime, signal) {
+  return new Promise((resolve,reject) => {
+    signal.throwIfAborted()
+    const queue = generationQueues.get(runtime) ?? {active:0, waiting:[]}
+    generationQueues.set(runtime,queue)
+    const finish = () => {
+      const next = queue.waiting.shift()
+      if (next) next()
+      else if (--queue.active === 0) generationQueues.delete(runtime)
+    }
+    if (queue.active < 2) {
+      queue.active++
+      resolve(finish)
+      return
+    }
+    const start = () => {
+      signal.removeEventListener('abort',stop)
+      resolve(finish)
+    }
+    const stop = () => {
+      queue.waiting.splice(queue.waiting.indexOf(start),1)
+      reject(signal.reason)
+    }
+    queue.waiting.push(start)
+    signal.addEventListener('abort',stop,{once:true})
+  })
 }
 
 const levels = ['Low','Medium','High']
@@ -25,11 +42,15 @@ const runId = (id) => typeof id === 'string' && idPattern.test(id)
 const bounded = (n) => Number.isFinite(n) && Math.abs(n) < 1e7
 const modes = ['whole','mask','markup']
 const exampleKinds = ['Like this','Not this','Focal area']
-const states = ['pending','done','failed','uncertain']
+const states = ['pending','done','failed','uncertain','stopped']
 const judgments = ['pass','warn','fail']
 const providers = ['live','fixture','unconfigured']
 const checkRules = (run) => (run.style?.rules ?? []).filter((rule) => rule.check.trim())
 const incompleteCheck = (rule) => ({id:rule.id,title:rule.title,status:'warn',obs:'The reviewer did not return a judgment.'})
+const markStopped = run => {
+  run.status = 'stopped'
+  delete run.retryNeedsConfirmation
+}
 
 export function validSettings(settings) {
   return object(settings) && levels.includes(settings.quality) && levels.includes(settings.complexity) &&
@@ -138,17 +159,20 @@ export function validateRuns(runs, assets) {
   }
 }
 
-function restoredRuns(runs) {
+function restoredRuns(runs, stopped) {
   let changed = false
   for (const run of runs) {
     if (run.status === 'pending') {
       changed = true
-      const atRisk = run.provider === 'live' && run.dispatched !== false
-      run.status = atRisk ? 'uncertain' : 'failed'
-      run.retryNeedsConfirmation = atRisk
-      run.error = atRisk
-        ? 'Charcoal closed before the provider confirmed completion. Retry only if you accept a possible duplicate charge.'
-        : 'Charcoal closed before the run finished. Retry the run.'
+      if (stopped(run.id)) markStopped(run)
+      else {
+        const atRisk = run.provider === 'live' && run.dispatched !== false
+        run.status = atRisk ? 'uncertain' : 'failed'
+        run.retryNeedsConfirmation = atRisk
+        run.error = atRisk
+          ? 'Charcoal closed before the provider confirmed completion. Retry only if you accept a possible duplicate charge.'
+          : 'Charcoal closed before the run finished. Retry the run.'
+      }
     }
     for (const candidate of run.candidates) {
       if (candidate.reviewStatus !== 'pending') continue
@@ -168,8 +192,10 @@ export function createJobs(store, providerOrRuntime, legacyEngine) {
     ? providerOrRuntime
     : {provider:providerOrRuntime,engine:legacyEngine}
   const busy = new Set()
+  const active = new Map()
   const list = () => store.get('runs',[])
   const get = (id) => list().find((run) => run.id === id)
+  const stopped = id => store.get(runStopKey(id),false)
   const save = (update) => {
     const runs = list()
     const index = runs.findIndex((run) => run.id === update.id)
@@ -179,7 +205,7 @@ export function createJobs(store, providerOrRuntime, legacyEngine) {
   }
   const recovery = () => {
     const runs = list()
-    if (restoredRuns(runs)) store.set('runs',runs)
+    if (restoredRuns(runs,stopped)) store.set('runs',runs)
   }
   const bytes = (id) => {
     const data = readAsset(store,id)?.bytes
@@ -245,20 +271,27 @@ export function createJobs(store, providerOrRuntime, legacyEngine) {
   async function execute(initial) {
     const {id,guideMode,guidePng,settings,label} = initial
     const {provider,engine} = runtime
+    const controller = new AbortController()
+    const {signal} = controller
     let run = initial
+    active.set(id,controller)
     busy.add(id)
     let generated = false
-    const release = await generationSlot(runtime)
+    let release
     try {
+      release = await generationSlot(runtime,signal)
+      signal.throwIfAborted()
       if (!engine) throw new Error('Add an OpenAI API key in the Workspace menu, or set OPENAI_API_KEY and restart Charcoal.')
       const inputs = run.inputs.map(bytes)
       const [width,height] = SIZES[settings.size].split('x').map(Number)
       const regional = guideMode === 'whole' ? null
         : await prepareRegional(inputs[0],Buffer.from(guidePng,'base64'),guideMode,width,height)
       if (regional) inputs[0] = regional.first
+      signal.throwIfAborted()
       run.dispatched = true
       save(run)
-      const result = await engine.generate(run,inputs,regional)
+      const result = await engine.generate(run,inputs,regional,signal)
+      signal.throwIfAborted()
       generated = true
       run.usage = result.usage
       run.retryNeedsConfirmation = provider === 'live'
@@ -272,12 +305,14 @@ export function createJobs(store, providerOrRuntime, legacyEngine) {
         const candidateId = `${id}-out-${i+1}`
         const name = `${label}${expected > 1 ? ` ${i+1}` : ''}.png`
         try {
-          await importAsset(store,{name:`Raw response ${i+1}.png`,bytes:raw},{id:rawId})
+          await importAsset(store,{name:`Raw response ${i+1}.png`,bytes:raw},{id:rawId,signal})
+          signal.throwIfAborted()
           run = get(id)
           run.rawIds.push(rawId)
           save(run)
           const output = regional ? await unframe(raw,regional,guideMode === 'mask') : {bytes:raw}
-          await importAsset(store,{name,bytes:output.bytes},{id:candidateId,normalized:regional !== null})
+          await importAsset(store,{name,bytes:output.bytes},{id:candidateId,normalized:regional !== null,signal})
+          signal.throwIfAborted()
           const checks = output.exactPixels ? [{
             id:'pixel',title:'Beyond the blend',status:'pass',
             obs:`All ${output.exactPixels.toLocaleString('en-US')} pixels beyond the painted area and its blend match the source exactly.`,
@@ -286,6 +321,7 @@ export function createJobs(store, providerOrRuntime, legacyEngine) {
           run.candidates.push({id:candidateId,rawId,checks,reviewStatus:'pending',createdAt:new Date().toISOString()})
           save(run)
         } catch (error) {
+          signal.throwIfAborted()
           failures.push(`Variation ${i+1}: ${error.message}`)
         }
       }
@@ -295,11 +331,13 @@ export function createJobs(store, providerOrRuntime, legacyEngine) {
       delete run.retryNeedsConfirmation
     } catch (error) {
       run = get(id)
-      run.status = error.uncertain ? 'uncertain' : 'failed'
-      run.retryNeedsConfirmation = provider === 'live' && (generated || Boolean(error.uncertain))
-      run.error = run.rawIds.length ? `${error.message} Saved raw responses are available in the run record.` : error.message
+      if (!signal.aborted) {
+        run.status = error.uncertain ? 'uncertain' : 'failed'
+        run.retryNeedsConfirmation = provider === 'live' && (generated || Boolean(error.uncertain))
+        run.error = run.rawIds.length ? `${error.message} Saved raw responses are available in the run record.` : error.message
+      }
     } finally {
-      try { save(run) } finally { busy.delete(id); release() }
+      try { save(run) } finally { active.delete(id); busy.delete(id); release?.() }
     }
     for (const candidate of run.candidates) {
       if (candidate.reviewStatus === 'pending') await review(id,candidate.id)
@@ -308,6 +346,7 @@ export function createJobs(store, providerOrRuntime, legacyEngine) {
 
   function submit(body,original) {
     if (typeof body?.id === 'string' && get(body.id)) return get(body.id)
+    if (runId(body?.id) && stopped(body.id)) throw bad('This image request was stopped.',409)
     if (runId(body?.id) && store.get('run-receipt:'+body.id,null)) {
       throw bad('This run ID belongs to an earlier project snapshot. Start a new batch.',409)
     }
@@ -323,6 +362,20 @@ export function createJobs(store, providerOrRuntime, legacyEngine) {
   return {
     list, get, recovery, submit,
     get busy() { return busy.size > 0 },
+    stop(ids) {
+      if (!Array.isArray(ids) || ids.length < 1 || ids.length > 4 || new Set(ids).size !== ids.length ||
+          !ids.every(runId)) throw bad('Choose up to four image requests to stop.')
+      const runs = list()
+      const affected = runs.filter(run => ids.includes(run.id))
+      for (const id of ids) store.set(runStopKey(id),true)
+      const pending = affected.filter(run => run.status === 'pending')
+      if (pending.length) {
+        for (const run of pending) markStopped(run)
+        store.set('runs',runs)
+        for (const run of pending) active.get(run.id)?.abort()
+      }
+      return affected
+    },
     retry(id,retryId,confirmed) {
       const {provider} = runtime
       const run = get(id)

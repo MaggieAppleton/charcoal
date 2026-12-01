@@ -1,6 +1,6 @@
 import { Accordion } from '@base-ui/react/accordion'
 import { Menu } from '@base-ui/react/menu'
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useId, useLayoutEffect, useRef, useState } from 'react'
 import { Icon } from './Icon.js'
 import type { Asset } from './model'
 import { ExampleFigure, ExampleList } from './StyleExamples'
@@ -169,12 +169,12 @@ export function StyleEditor({ store, assets, attachments, onChange, onImportExam
                   <Icon name="sliders" /><span>For this run</span>
                 </Menu.Item>
                 <Menu.Item className="menu-item" onClick={() => { setRename(false); setView('archive') }}>
-                  <Icon name="x" /><span>Archive style</span>
+                  <Icon name="archive" /><span>Archive style</span>
                 </Menu.Item>
               </>}
               {archivedStyles.length > 0 && <Menu.SubmenuRoot>
                 <Menu.SubmenuTrigger className="menu-item">
-                  <Icon name="doc" /><span>Archived styles</span>
+                  <Icon name="archive" /><span>Archived styles</span>
                   <span className="muted style-archive-count">{archivedStyles.length}</span><Icon name="chevRight" />
                 </Menu.SubmenuTrigger>
                 <Menu.Portal>
@@ -197,7 +197,7 @@ export function StyleEditor({ store, assets, attachments, onChange, onImportExam
           aria-expanded={view === 'history'} onClick={() => {
             if (view === 'history') returnToRules()
             else { setView('history'); setVersion(undefined) }
-          }}>{style.version ? `Version ${style.version}${style.dirty ? ', edited' : ''}` : 'Draft'}</button>
+          }}>{style.version ? `Version ${style.version}${style.dirty ? ', edited' : ''}` : 'Not saved yet'}</button>
         <span className="spacer" />
         {style.dirty && <button id="saveStyle" type="button" className="btn primary" onClick={() => {
           savedVersion.current = true
@@ -205,7 +205,11 @@ export function StyleEditor({ store, assets, attachments, onChange, onImportExam
         }}>Save as version {style.version + 1}</button>}
       </>}
     </div>
-    {!style && <p className="muted style-message">Your prompt goes to Sunburst as written, with no checks afterwards.</p>}
+    {!style && <div className="style-empty">
+      <p className="muted style-message">Your prompt goes to Sunburst as written, with no checks afterwards.
+        A style adds the same instructions to every request and checks each result.</p>
+      <button type="button" className="btn lead" onClick={createStyle}><Icon name="plus" />Create a style</button>
+    </div>}
     {style && view === 'archive' && <div className="style-archive" role="group" aria-label="Archive style">
       <p>Archive <strong>{style.name}</strong>?</p>
       <div>
@@ -232,6 +236,8 @@ export function StyleEditor({ store, assets, attachments, onChange, onImportExam
       }}><Icon name="x" /></button>
     </form>}
     {style && view === 'rules' && <>
+      {!style.rules.length && <p className="muted style-message">Add a rule for something every image should do,
+        such as “quiet background” or “two-colour palette”.</p>}
       <Accordion.Root ref={ruleList} value={openRule} onValueChange={setOpenRule}>
         {style.rules.map(rule => <Accordion.Item className={`rule${rule.on ? '' : ' off'}`} value={rule.id} key={rule.id} data-rule={rule.id}>
           <div className="rrow">
@@ -241,10 +247,7 @@ export function StyleEditor({ store, assets, attachments, onChange, onImportExam
             <Accordion.Header>
               <Accordion.Trigger className="rule-trigger" aria-label={rule.title || 'Untitled rule'} data-tip={rule.title}>
                 <span className="t">{rule.title || <span className="muted">Untitled rule</span>}</span>
-                <span className="kinds" aria-hidden="true">
-                  <span className={rule.prompt.trim() ? 'on' : ''} data-tip={rule.prompt.trim() ? 'Adds to the prompt' : 'Adds nothing to the prompt'}><Icon name="lines" /></span>
-                  <span className={rule.check.trim() ? 'on' : ''} data-tip={rule.check.trim() ? 'Checks each result' : 'No check'}><Icon name="eye" /></span>
-                </span>
+                <span className="rule-uses" aria-hidden="true">{ruleUses(rule)}</span>
                 <span className="chev"><Icon name="chevRight" /></span>
               </Accordion.Trigger>
             </Accordion.Header>
@@ -310,15 +313,21 @@ type RuleFieldsProps = Pick<StyleEditorProps, 'assets' | 'attachments' | 'onImpo
   focusName?: (input: HTMLInputElement) => void
 }
 
+function ruleUses(rule: Rule) {
+  const prompt = !!rule.prompt.trim(), check = !!rule.check.trim()
+  return prompt && check ? 'Prompt + check' : prompt ? 'Prompt' : check ? 'Check' : 'Empty'
+}
+
 function RuleFields({ rule, assets, attachments, onChange, onRemove, focusName, onImportExamples }: RuleFieldsProps) {
+  const hint = useId()
   return <div className="rbody">
     <label><span className="field-l">Name</span><input ref={input => { if (input) focusName?.(input) }}
       type="text" value={rule.title} onChange={event => onChange({ ...rule, title: event.target.value })} /></label>
-    <label><span className="field-l">Adds to the prompt</span><textarea rows={2}
-      placeholder="Words Sunburst gets with every request" value={rule.prompt}
+    <label><span className="field-l">Adds to the prompt</span><span className="field-hint" id={`${hint}-prompt`}>Sent with every request while this rule is on.</span><textarea rows={2} aria-label="Adds to the prompt" aria-describedby={`${hint}-prompt`}
+      placeholder="Build figures from a few simple shapes" value={rule.prompt}
       onChange={event => onChange({ ...rule, prompt: event.target.value })} /></label>
-    <label><span className="field-l">Looks for in each result</span><textarea rows={2}
-      placeholder="What a passing image shows" value={rule.check}
+    <label><span className="field-l">Looks for in each result</span><span className="field-hint" id={`${hint}-check`}>Each new image is reviewed for this. Leave empty to skip the check.</span><textarea rows={2} aria-label="Looks for in each result" aria-describedby={`${hint}-check`}
+      placeholder="Figures read clearly at thumbnail size" value={rule.check}
       onChange={event => onChange({ ...rule, check: event.target.value })} /></label>
     <ExampleList rule={rule} assets={assets} attachments={attachments} onChange={onChange}
       onImportExamples={onImportExamples} />

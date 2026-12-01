@@ -11,8 +11,18 @@ import {Review,type CandidateAction} from './Review'
 import {RunDialog} from './RunDialog'
 import {Tooltip} from './Tooltip'
 import {WorkspaceMenu} from './WorkspaceMenu'
-import type {BoardSession} from './board-session'
-import {clipboardImages} from './clipboard'
+import type {BoardSession,Submission} from './board-session'
+import {
+  CHARCOAL_CLIPBOARD_MIME,
+  hasActiveTextSelection,
+  isApplePlatform,
+  isEditableElement,
+  readInternalClipboard,
+  resolveNativePaste,
+  serializeCharcoalClipboard,
+  writeInternalClipboard,
+  type CharcoalImageClipboard,
+} from './clipboard'
 import {providerCredentials,type BoardList} from './client'
 import {guideLayer,guidePercent} from './guides'
 import {promptParts,SIZES} from './request.js'
@@ -28,7 +38,8 @@ import {markRect} from './board-marks'
 import {activeStyle,effectiveRules,saveStyleVersion} from './styles'
 import {candidateAgeMs,candidatePositions,importPositions,itemsFor,NEW_RESULT_MS} from './workspace'
 import type {Asset,GuideMode,Run,Workspace,StudyMode} from './model'
-import type {Point} from './board-geometry'
+import {generationLocations,intersects,placeCopiedGroup,type Point} from './board-geometry'
+import {imageBatches,withImageBatches} from './image-submissions.js'
 
 type Layer = {id:string; mode:'edit'|'review'; origin?:DOMRect; initialLayer?:'area'|'sketch'}
 const message = (error:unknown)=>error instanceof Error?error.message:String(error)
@@ -48,18 +59,32 @@ function withoutAttachments(workspace:Workspace,ids:ReadonlySet<string>):Workspa
   }
 }
 
+function activeImageBatch(workspace:Workspace,runs:Run[],submissions:Submission[]):string[] {
+  const pending=new Set([...runs,...submissions].filter(run=>run.status==='pending').map(run=>run.id))
+  if (!pending.size) return []
+  const current=workspace.pendingSubmission?.ids
+  if (current?.some(id=>pending.has(id))) return current
+  const latest=Object.keys(workspace.runBriefs??{}).findLast(id=>pending.has(id))??Array.from(pending).at(-1)!
+  const recent=imageBatches(workspace).find(batch=>batch.ids.includes(latest))
+  if (recent) return recent.ids
+  const batch=workspace.runBriefs?.[latest]?.batchId
+  if (!batch) return [latest]
+  return Object.entries(workspace.runBriefs??{}).flatMap(([id,brief])=>brief.batchId===batch?[id]:[])
+}
+
 type Props = {
   session:BoardSession
   catalogue:BoardList
   focusWorkspace:boolean
   onBoardSelect:(id:string)=>Promise<void>
   onBoardCreate:(name:string)=>Promise<void>
-  onBoardRename:(name:string)=>Promise<void>
+  onBoardRename:(id:string,name:string)=>Promise<void>
   onBoardSetArchived:(id:string,archived:boolean)=>Promise<void>
 }
 
 export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreate,onBoardRename,onBoardSetArchived}:Props) {
-  const {boot,workspace:w,projectVersion,saveError,submissions,metaphorStatus} = useSyncExternalStore(session.subscribe,session.snapshot)
+  const {boot,workspace:w,projectVersion,saveError,submissions,imageSubmissions,acceptingImageSubmission,
+    stoppingImageIds,metaphorStatus} = useSyncExternalStore(session.subscribe,session.snapshot)
   const {client,setBoot,setWorkspace,refresh} = session
   const [metaphorMode,setMetaphorMode] = useState(false)
   const [metaphorSelection,setMetaphorSelection] = useState<string|null>(null)
@@ -72,13 +97,14 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
   const [imageToRename,setImageToRename] = useState<{id:string;name:string;trigger:HTMLButtonElement}|null>(null)
   const [highlight,setHighlight] = useState<string|null>(null)
   const [notice,setNotice] = useState('')
+  const [clipboardNotice,setClipboardNotice] = useState<{id:number;text:string}|null>(null)
   const [error,setError] = useState('')
+  const clipboardFallback = useRef<{kind:'copy'|'cut';timer:number}|null>(null)
   const [unavailableBatch,setUnavailableBatch] = useState<string>()
   const [dragging,setDragging] = useState(false)
   const [showReferences,setShowReferences] = useState(false)
   const [showPins,setShowPins] = useState(false)
-  const [sending,setSending] = useState(false)
-  const [sent,setSent] = useState(false)
+  const [sentBatch,setSentBatch] = useState<string>()
   const pinsButton = useRef<HTMLButtonElement>(null)
   const [now,setNow] = useState(()=>Date.now())
   const referencesButton = useRef<HTMLButtonElement>(null)
@@ -101,16 +127,21 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
   const frame = useRef<HTMLElement>(null)
   const files = useRef<HTMLInputElement>(null)
   const projectFile = useRef<HTMLInputElement>(null)
-  const sendLock = useRef(false)
   const {assets,runs} = boot
+  const sending=!!acceptingImageSubmission
+  const sent=!!sentBatch
   const fingerprint=draftKey(w)
-  const pending=w.pendingSubmission
-  const matchingBatch=pending && (pending.fingerprint===fingerprint ||
-    [3,2,1,null].some(version=>pending.fingerprint===draftKey(w,version))) ? pending : undefined
+  const stopIds=stoppingImageIds??acceptingImageSubmission?.ids??activeImageBatch(w,runs,submissions)
+  const savedBatches=imageBatches(w)
+  const fingerprints=new Set(savedBatches.length?[fingerprint,...[3,2,1,null].map(version=>draftKey(w,version))]:[])
+  const matchingBatches=savedBatches.filter(batch=>fingerprints.has(batch.fingerprint))
+  const submittingBatchIds=new Set(imageSubmissions.map(submission=>submission.ids[0]))
+  // A second Send during submission starts a fresh round. A fully submitted
+  // round cannot hide an earlier interrupted round with the same draft.
+  const latestMatch=matchingBatches.at(-1)
+  const matchingBatch=latestMatch && !submittingBatchIds.has(latestMatch.ids[0]) ? matchingBatches.findLast(batch=>
+    !submittingBatchIds.has(batch.ids[0])&&(batch.recoveryOnly||batch.ids.some(id=>!runs.some(run=>run.id===id)))) : undefined
   const recoveryUnavailable=!!matchingBatch && matchingBatch.ids[0]===unavailableBatch
-  const batchPending = matchingBatch?.ids.some(id=>runs.some(run=>run.id===id&&run.status==='pending') ||
-    submissions.some(job=>job.id===id&&job.status==='pending')) ?? false
-  const submitted = batchPending && matchingBatch?.ids.every(id=>runs.some(run=>run.id===id)||submissions.some(job=>job.id===id&&job.status==='pending'))
   const deletedIds = new Set(w.deletedImageIds)
 
   const patch = (update:Partial<Workspace> & Pick<BoardPatch,'markPoints'|'markChanges'>)=>setWorkspace((prev)=>{
@@ -163,7 +194,7 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
   const lengthNotice=!checkingSavedBatch && promptLength>promptLimit ? `Use up to ${promptLimit.toLocaleString()} characters in the prompt.` : ''
   const hasLiteralBrief=hasPromptText(composedPrompt)
   const imageDirectedStudy=selected.length>0 && (studyMode!=='illustration' || (!!w.target && w.guideMode==='markup'))
-  const canSend=!missingReferences && !lengthNotice && !sending && !sent && !submitted &&
+  const canSend=!missingReferences && !lengthNotice && !sending && !stoppingImageIds && !sent &&
     (studyMode==='illustration' || studyMode==='composition' || !!w.target) &&
     (needsPlan ? hasLiteralBrief : !!studyPreviews[0].prompt.trim() && (hasLiteralBrief || imageDirectedStudy))
   const parts = promptParts({prompt:studyPreviews[0].prompt,inputs:selected.flatMap((id)=>image(id)??[]),target:w.target,
@@ -173,14 +204,27 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
   const candidate = layerRun?.candidates.find((c)=>c.id===layer?.id)
   const retried = new Set(runs.flatMap((r)=>r.retriedFrom??[]))
   const deletedRunIds = new Set(w.deletedRunIds)
-  const canvasRuns = runs.filter((r)=>r.status!=='done'&&!r.candidates.length&&!retried.has(r.id)&&!deletedRunIds.has(r.id))
+  const canvasRuns = runs.filter((r)=>r.status!=='done'&&r.status!=='stopped'&&!r.candidates.length&&!retried.has(r.id)&&!deletedRunIds.has(r.id))
   const busy = submissions.some(job=>job.status==='pending') || runs.some((r)=>r.status==='pending'||r.candidates.some((c)=>c.reviewStatus==='pending'))
 
   useEffect(()=>{
-    if (!sent) return
-    const timer=window.setTimeout(()=>setSent(false),2200)
+    if (!sentBatch) return
+    const timer=window.setTimeout(()=>setSentBatch(current=>current===sentBatch?undefined:current),2200)
     return ()=>window.clearTimeout(timer)
-  },[sent])
+  },[sentBatch])
+
+  useEffect(()=>{
+    if (!clipboardNotice) return
+    const timer=window.setTimeout(()=>setClipboardNotice(current=>current?.id===clipboardNotice.id?null:current),2200)
+    return ()=>window.clearTimeout(timer)
+  },[clipboardNotice])
+
+  useEffect(()=>()=>{
+    if (clipboardFallback.current) {
+      window.clearTimeout(clipboardFallback.current.timer)
+      clipboardFallback.current=null
+    }
+  },[])
 
   useEffect(()=>{
     void refresh().catch((err)=>setError(message(err)))
@@ -240,7 +284,10 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
     const additions=ids.filter((id)=>!selected.includes(id))
     const available=8-selected.length
     const accepted=additions.slice(0,available)
-    if (accepted.length) patch({attachments:[...w.attachments,...accepted]})
+    if (accepted.length) {
+      patch({attachments:[...w.attachments,...accepted]})
+      setMetaphorMode(false)
+    }
     setNotice(additions.length>available?`Eight images at most. Remove one to add ${image(additions[available])?.name ?? 'another image'}.`:'')
   }
   function clearIllustration() {
@@ -269,6 +316,7 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
     setWorkspace(prev=>({...prev,promptBlockIds:prev.promptBlockIds?.filter(link=>link!==id)}))
   }
   function togglePromptBlock(id:string) {
+    if (!w.promptBlockIds?.includes(id)) setMetaphorMode(false)
     setWorkspace(prev=>{
       const links=prev.promptBlockIds??[]
       return {...prev,promptBlockIds:links.includes(id)?links.filter(link=>link!==id):[...links,id]}
@@ -337,8 +385,8 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
     const node=frame.current?.querySelector<HTMLElement>(`.tile[data-id="${CSS.escape(id)}"]`)
     setLayer({id,mode,initialLayer,origin:node?.getBoundingClientRect()})
     setDetails(null)
+    setMetaphorMode(false)
     if (mode==='edit') {
-      setMetaphorMode(false)
       if (!selected.includes(id) && selected.length===8) {
         setLayer(null); setNotice('Eight images at most. Remove one to edit this image.'); return
       }
@@ -419,7 +467,7 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
         deletedImageIds:restoredTombstones.length
           ? [...new Set([...(prev.deletedImageIds ?? []),...restoredTombstones])]
           : prev.deletedImageIds,
-        ...(inputsUnchanged?previousInputs:{}),
+        ...(inputsUnchanged?previousInputs:prev.active&&added.has(prev.active)?{active:null}:{}),
       }
     })
     redo()
@@ -429,7 +477,7 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
   async function importBoard(batch:File[],at?:Point,attach=false) {
     if (!batch.length) return
     const origin=at??board.current?.center()??{x:48,y:72}
-    const occupied=items.flatMap((item)=>board.current?.getImageRect(item.id)??[])
+    const occupied=board.current?.placement().obstacles??[]
     const importTrigger=document.activeElement?.closest('button.import,button.empty-import')
     try {
       await session.runAssetImport(async()=>{
@@ -437,7 +485,12 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
         const current=session.snapshot()
         if (!added.length || current.projectVersion!==projectVersion) return
         const deleted=new Set(current.workspace.deletedImageIds)
-        const occupiedPositions=Object.entries(current.workspace.positions).flatMap(([id,rect])=>deleted.has(id)?[]:[rect])
+        const visible=new Set([
+          ...current.boot.assets.map(asset=>asset.id),
+          ...current.submissions.filter(job=>job.status==='pending').map(job=>job.id),
+          ...current.boot.runs.filter(run=>run.status==='pending'&&!run.candidates.length).map(run=>run.id),
+        ])
+        const occupiedPositions=Object.entries(current.workspace.positions).flatMap(([id,rect])=>visible.has(id)&&!deleted.has(id)?[rect]:[])
         const focusCanvas=importTrigger && importTrigger===document.activeElement
         addToCanvas(added,importPositions(added,origin,[...occupied,...occupiedPositions]),attach)
         if (focusCanvas) board.current?.focus()
@@ -482,23 +535,148 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
     setBoot((prev)=>({...prev,assets:prev.assets.map((asset)=>asset.id===id?renamed:asset)}))
   }
 
+  function flashClipboard(text:string) {
+    setClipboardNotice({id:Date.now()+Math.random(),text})
+  }
+
+  function copyOrCutSelectedImages(mode:'copy'|'cut',clipboardData:DataTransfer|null):boolean {
+    const selectedImages=board.current?.getSelectedImages()??[]
+    if (!selectedImages.length) return false
+    const payload:CharcoalImageClipboard={
+      version:1,
+      sourceBoardId:client.boardId,
+      items:selectedImages.map(({id,name,rect})=>({assetId:id,name,rect})),
+      copiedAt:Date.now(),
+    }
+    writeInternalClipboard(payload)
+    if (clipboardData) {
+      try { clipboardData.setData(CHARCOAL_CLIPBOARD_MIME,serializeCharcoalClipboard(payload)) }
+      catch { /* Some browsers restrict custom MIME writes on clipboardData. */ }
+    }
+    if (mode==='cut') {
+      session.history.record(deleteSelection(selectedImages.map(item=>item.id),[]))
+      board.current?.clearSelection()
+    }
+    const verb=mode==='cut'?'Cut':'Copied'
+    flashClipboard(selectedImages.length===1?`${verb} 1 image`:`${verb} ${selectedImages.length} images`)
+    return true
+  }
+
+  async function pasteCharcoalImages(payload:CharcoalImageClipboard) {
+    if (!payload.items.length) return
+    const sameBoard=payload.sourceBoardId===client.boardId
+    try {
+      await session.runAssetImport(async()=>{
+        const copied=await client.copyAssets(payload.sourceBoardId,payload.items.map(item=>item.assetId))
+        const current=session.snapshot()
+        if (!copied.length || current.projectVersion!==projectVersion) return
+        setBoot((prev)=>({...prev,assets:[...prev.assets.filter((a)=>!copied.some((b)=>a.id===b.id)),...copied]}))
+        const placement=board.current?.placement()
+        const view=placement?.view??{x:72,y:52,width:640,height:460}
+        const deleted=new Set(current.workspace.deletedImageIds)
+        const visible=new Set([
+          ...current.boot.assets.map(asset=>asset.id),
+          ...current.submissions.filter(job=>job.status==='pending').map(job=>job.id),
+          ...current.boot.runs.filter(run=>run.status==='pending'&&!run.candidates.length).map(run=>run.id),
+        ])
+        const occupiedPositions=Object.entries(current.workspace.positions).flatMap(([id,rect])=>visible.has(id)&&!deleted.has(id)?[rect]:[])
+        const occupied=[...(placement?.obstacles??[]),...occupiedPositions,...current.workspace.annotations.map(markRect)]
+        const placedRects=placeCopiedGroup(payload.items.map(item=>item.rect),occupied,view,sameBoard)
+        const positions=Object.fromEntries(copied.map((asset,index)=>[asset.id,placedRects[index]]))
+        addToCanvas(copied,positions)
+        board.current?.selectImages(copied.map(asset=>asset.id))
+        flashClipboard(copied.length===1?'Pasted 1 image':`Pasted ${copied.length} images`)
+      })
+    } catch (err) { setError(message(err)) }
+  }
+
   useEffect(()=>{
+    const clearFallback=()=>{
+      if (clipboardFallback.current) {
+        window.clearTimeout(clipboardFallback.current.timer)
+        clipboardFallback.current=null
+      }
+    }
+    const hasOpenOverlay=()=>Boolean(
+      layer||details||projectToOpen||imageToRename||showReferences||showPins||
+      document.querySelector('dialog[open], [role="dialog"]:not([hidden]), [role="menu"]:not([hidden]), .pop:not([hidden]), #workspace-menu, .board-menu, .sx-pop')
+    )
+    const canUseCanvasClipboard=(target:EventTarget|null)=>
+      !hasOpenOverlay()&&!isEditableElement(target)&&!isEditableElement(document.activeElement)&&!hasActiveTextSelection()
+
     const key=(e:KeyboardEvent)=>{
       if (e.key==='Tab') delete document.documentElement.dataset.modality
-      if (e.key!=='Escape'||e.defaultPrevented||details||projectToOpen||imageToRename||frame.current?.querySelector('.pop:not([hidden])')) return
-      if (!frame.current?.querySelector('#workspace-menu')) closeLayer()
+      if (e.key==='Escape'&&!e.defaultPrevented&&!details&&!projectToOpen&&!imageToRename&&!frame.current?.querySelector('.pop:not([hidden])')) {
+        if (!frame.current?.querySelector('#workspace-menu')) closeLayer()
+        return
+      }
+      if (e.defaultPrevented||e.repeat||e.altKey||e.shiftKey||!(e.metaKey||e.ctrlKey)) return
+      const pressed=e.key.toLowerCase()
+      if (pressed!=='c'&&pressed!=='x'&&pressed!=='v') return
+      if (!canUseCanvasClipboard(e.target)) return
+
+      const apple=isApplePlatform()
+      const isNativeChord=apple?(e.metaKey&&!e.ctrlKey):(e.ctrlKey&&!e.metaKey)
+      const isAlternateChord=apple?(e.ctrlKey&&!e.metaKey):(e.metaKey&&!e.ctrlKey)
+
+      if (isAlternateChord) {
+        if (pressed==='c'||pressed==='x') {
+          if (copyOrCutSelectedImages(pressed==='x'?'cut':'copy',null)) e.preventDefault()
+        } else {
+          const internal=readInternalClipboard()
+          if (internal?.items.length) {
+            e.preventDefault()
+            void pasteCharcoalImages(internal)
+          }
+        }
+        return
+      }
+
+      if (isNativeChord&&(pressed==='c'||pressed==='x')) {
+        if (!(board.current?.getSelectedImages().length??0)) return
+        clearFallback()
+        const kind=pressed==='x'?'cut':'copy'
+        clipboardFallback.current={
+          kind,
+          timer:window.setTimeout(()=>{
+            clipboardFallback.current=null
+            if (canUseCanvasClipboard(document.activeElement)) copyOrCutSelectedImages(kind,null)
+          },25),
+        }
+      }
     }
+    const handleCopyOrCut=(mode:'copy'|'cut')=>(e:ClipboardEvent)=>{
+      clearFallback()
+      if (!canUseCanvasClipboard(e.target)) return
+      if (copyOrCutSelectedImages(mode,e.clipboardData)) e.preventDefault()
+    }
+    const copy=handleCopyOrCut('copy')
+    const cut=handleCopyOrCut('cut')
     const paste=(e:ClipboardEvent)=>{
       if (projectToOpen||imageToRename||layer||details) return
-      const batch=clipboardImages(e.clipboardData,document.activeElement)
-      if (batch.length) { e.preventDefault(); void importBoard(batch) }
+      const decision=resolveNativePaste(e.clipboardData,document.activeElement,readInternalClipboard(),canUseCanvasClipboard(e.target))
+      if (decision.kind==='charcoal') {
+        e.preventDefault()
+        void pasteCharcoalImages(decision.payload)
+      } else if (decision.kind==='files') {
+        e.preventDefault()
+        void importBoard(decision.files)
+      }
     }
     window.addEventListener('keydown',key)
+    window.addEventListener('copy',copy)
+    window.addEventListener('cut',cut)
     window.addEventListener('paste',paste)
-    return ()=>{window.removeEventListener('keydown',key);window.removeEventListener('paste',paste)}
+    return ()=>{
+      window.removeEventListener('keydown',key)
+      window.removeEventListener('copy',copy)
+      window.removeEventListener('cut',cut)
+      window.removeEventListener('paste',paste)
+    }
   })
   async function send(startFresh=false) {
-    if (sendLock.current || !canSend || recoveryUnavailable!==startFresh) return
+    if (!canSend || recoveryUnavailable!==startFresh) return
+    const startPlacement=board.current?.placement()
     const previous=startFresh?undefined:matchingBatch
     if(previous?.recoveryOnly) {
       // Import already reconciled durable results. A missing image may still
@@ -506,13 +684,19 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
       setUnavailableBatch(previous.ids[0])
       return
     }
-    const batch=previous && partial ? previous : {fingerprint,ids:studyPreviews.map(()=>crypto.randomUUID())}
+    const batch=previous && partial ? previous : {fingerprint,ids:studyPreviews.map(()=>crypto.randomUUID()),studyMode}
     const submissionIds=batch.ids
     const recoveryOnly=!startFresh && recoverPlanOnly
-    sendLock.current=true
+    const attempt=session.startImageSubmission(submissionIds)
+    if(!attempt)return
+    const batchId=submissionIds[0]
+    const clearReceipt=()=>setSentBatch(current=>current===batchId?undefined:current)
+    const currentDraft=()=>{
+      const current=session.snapshot().workspace
+      return current.pendingSubmission?.ids[0]===batchId && draftKey(current)===fingerprint
+    }
     setError('')
-    setSending(true)
-    setSent(true)
+    setSentBatch(batchId)
     try {
       const target=image(w.target)
       const guide=target?w.guides[target.id]??[]:[]
@@ -523,75 +707,115 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
         ...prev,styleStore:{...prev.styleStore,styles:prev.styleStore.styles.map((s)=>s.id===saved.id?saved:s)},
       }))
       const inputRects=selected.flatMap((id)=>board.current?.getImageRect(id)??[])
-      const center=board.current?.center()??{x:48,y:72}
+      const view=startPlacement?.view??{x:72,y:52,width:640,height:460}
       const [px,py]=SIZES[w.settings.size].split('x').map(Number)
-      const sourceRect=inputRects[0]
-      const width=studyMode==='composition'?144:sourceRect?.width??176
-      const height=target?width*target.height/target.width:width*py/px
-      let x=inputRects.length?Math.max(...inputRects.map((r)=>r.x+r.width))+24:center.x-width/2
-      const y=sourceRect?.y??center.y-height/2
-      const rowWidth=(width+12)*Number(w.settings.count)
-      const occupied=[...items.flatMap((i)=>board.current?.getImageRect(i.id)??[]),
-        ...w.annotations.filter(mark=>mark.kind==='prompt').map(markRect),
-        ...submissions.filter(job=>!submissionIds.includes(job.id)).map(job=>job.rect),
-        ...runs.filter((r)=>r.status!=='done'&&!deletedRunIds.has(r.id)).map((r)=>({...r.rect,width:(r.rect.width+6)*Number(r.settings.count)}))]
-      for (const other of occupied.sort((a,b)=>a.x-b.x)) {
-        if (x<other.x+other.width+8 && x+rowWidth+8>other.x && y<other.y+other.height+8 && y+height+8>other.y) x=other.x+other.width+16
-      }
+      const sourceRect=inputRects.find(rect=>intersects(rect,view))
+      const aspect=target&&guideMode!=='whole'?target.height/target.width:py/px
+      const width=Math.max(1,Math.min(studyMode==='composition'?144:sourceRect?.width??176,view.width,view.height/aspect))
+      const sizes=studyPreviews.map(()=>({width,height:width*aspect}))
+      const occupied=[...(startPlacement?.obstacles??[]),...w.annotations.map(markRect)]
+      const locations=generationLocations(sizes,occupied,view,sourceRect)
       const drafts=studyPreviews.map((_,index)=>({id:submissionIds[index],label:composedPrompt.slice(0,65),
-        rect:submissions.find(job=>job.id===submissionIds[index])?.rect ?? {x:x+index*(width+12),y,width,height},
+        rect:w.positions[submissionIds[index]]??submissions.find(job=>job.id===submissionIds[index])?.rect??locations[index],
         status:'pending' as const}))
       const outstanding=drafts.filter(job=>!runs.some(run=>run.id===job.id))
       session.setSubmissions(previous=>[...previous.filter(job=>!submissionIds.includes(job.id)),...outstanding])
-      setWorkspace(prev=>({...prev,pendingSubmission:batch,
-        runBriefs:{...prev.runBriefs,...Object.fromEntries(outstanding.map(({id})=>[id,{prompt:composedPrompt,referenceDirections:w.referenceDirections??{}}]))}}))
+      setWorkspace(prev=>{
+        const accepted=new Set(session.snapshot().boot.runs.map(run=>run.id))
+        const earlier=imageBatches(prev).filter(item=>item.ids[0]!==batchId&&item.ids.some(id=>!accepted.has(id)))
+        return withImageBatches({...prev,
+          positions:{...prev.positions,...Object.fromEntries(outstanding.map(({id,rect})=>[id,rect]))},
+          runBriefs:{...prev.runBriefs,...Object.fromEntries(outstanding.map(({id})=>[id,{prompt:composedPrompt,
+            referenceDirections:w.referenceDirections??{},batchId}]))}},[...earlier,batch])
+      })
       if (layer?.mode==='edit') closeLayer()
       // Paint the acknowledgement and placeholders before preparing large edit guides.
       await new Promise<void>(resolve=>{
         const fallback=setTimeout(resolve,50)
         requestAnimationFrame(()=>{clearTimeout(fallback);setTimeout(resolve,0)})
       })
+      if (attempt.stopRequested) return
+      await session.flush()
+      if (attempt.stopRequested) return
+      session.acceptImageSubmission(attempt)
       let guidePng:string|undefined
       if (target&&guideMode!=='whole') {
         const ctx=guideLayer(guide,guideMode==='mask'?'area':'sketch',target.width,target.height)
         if (guidePercent(ctx)===0) throw new Error(w.guideMode==='mask'?'Paint an edit area before sending.':'Draw a sketch before sending.')
         guidePng=ctx.canvas.toDataURL('image/png').split(',')[1]
       }
-      await session.flush()
       const axis=regionalEdit?'freeform':studyAxis(studyMode,variation)
       const plan=!needsPlan?null:recoveryOnly?await client.recoverPlan(submissionIds[0]):await client.planCompositions({
         contractVersion:BATCH_PLAN_CONTRACT_VERSION,regionalEdit,id:submissionIds[0],count:studyPreviews.length,inputs:selected,userBrief,
         ...(axis==='composition'?{}:{axis}),
         prompt:[`Output format: ${w.settings.size} (${SIZES[w.settings.size]}). Compose every alternative within this aspect ratio.`,...(regionalEdit?['These are local edits around the painted area. Coordinate different ways to apply the requested local change; preserve the rest of the source composition.']:[]),...parts.map(part=>part.text)].join('\n')})
+      if (attempt.stopRequested) return
       if (needsPlan && !plan) {
-        setUnavailableBatch(submissionIds[0])
+        if (currentDraft()) setUnavailableBatch(batchId)
         session.setSubmissions(previous=>previous.filter(job=>!submissionIds.includes(job.id)))
-        setSent(false)
+        clearReceipt()
         return
       }
       for (const [index,study] of studyPreviews.entries()) {
         const id=submissionIds[index]
-        if (session.snapshot().boot.runs.some(run=>run.id===id)) continue
+        const current=session.snapshot()
+        if (current.boot.runs.some(run=>run.id===id)) continue
         const run=await client.submit({id,prompt:plan?renderComposition(study.prompt,plan,index,axis,studyMode):study.prompt,inputs:selected,target:w.target,
-          guideMode,guide,guidePng,settings:study.settings,style:snapshot,rect:drafts[index].rect})
-        setBoot((prev)=>({...prev,runs:[...prev.runs.filter((r)=>r.id!==run.id),run]}))
-        if (run.status==='failed'||run.status==='uncertain') setDetails(run.id)
+          guideMode,guide,guidePng,settings:study.settings,style:snapshot,rect:current.workspace.positions[id]??drafts[index].rect})
+        if (attempt.stopRequested) return
+        // Polling can observe an accepted or finished run before this response reaches the composer.
+        setBoot(prev=>prev.runs.some(existing=>existing.id===run.id)?prev:{...prev,runs:[...prev.runs,run]})
+        if ((run.status==='failed'||run.status==='uncertain')&&currentDraft()) setDetails(run.id)
       }
       // A new draft typed during submission should remain immediately sendable.
-      if (draftKey(session.snapshot().workspace)!==fingerprint) return
+      if (!currentDraft()) return
       if (Object.keys(w.styleStore.overrides).length) setWorkspace(prev=>{
         if (prev.styleStore.overrides!==w.styleStore.overrides) return prev
         const next={...prev,styleStore:{...prev.styleStore,overrides:{}}}
-        return draftKey(prev)===fingerprint
-          ? {...next,pendingSubmission:{fingerprint:draftKey(next),ids:submissionIds}} : next
+        return prev.pendingSubmission?.ids[0]===batchId&&draftKey(prev)===fingerprint
+          ? {...next,pendingSubmission:{...batch,fingerprint:draftKey(next)}} : next
       })
     } catch (err) {
+      if (attempt.stopRequested) return
       const error=message(err)
       session.setSubmissions(previous=>previous.map(job=>submissionIds.includes(job.id)?{...job,status:'failed',error}:job))
-      setSent(false)
-      setError(error)
+      clearReceipt()
+      if (currentDraft()) setError(error)
     }
-    finally { sendLock.current=false;setSending(false) }
+    finally { session.endImageSubmission(attempt) }
+  }
+
+  async function stopImages() {
+    const {imageSubmissions,stoppingImageIds}=session.snapshot()
+    if (!stopIds.length||stoppingImageIds) return
+    const attempt=imageSubmissions.find(submission=>submission.ids[0]===stopIds[0])
+    if (attempt) attempt.stopRequested=true
+    session.setStoppingImageIds(stopIds)
+    setError('')
+    try {
+      const {runs:stopped}=await client.stopRuns(stopIds)
+      const results=new Map(stopped.map(run=>[run.id,run]))
+      setBoot(prev=>{
+        const runs=prev.runs.map(run=>results.get(run.id)??run)
+        const known=new Set(runs.map(run=>run.id))
+        return {...prev,runs:[...runs,...stopped.filter(run=>!known.has(run.id))]}
+      })
+      session.setSubmissions(previous=>previous.filter(job=>!stopIds.includes(job.id)))
+      setWorkspace(prev=>{
+        const kept=new Set(session.snapshot().boot.runs.filter(run=>run.candidates.length).map(run=>run.id))
+        const positions={...prev.positions}
+        for (const id of stopIds) if (!kept.has(id)) delete positions[id]
+        return withImageBatches({...prev,positions},imageBatches(prev).filter(batch=>batch.ids[0]!==stopIds[0]))
+      })
+      setSentBatch(current=>current===stopIds[0]?undefined:current)
+      if (attempt) session.endImageSubmission(attempt)
+      await refresh()
+      await session.flush()
+    } catch (err) {
+      setError(message(err))
+    } finally {
+      session.setStoppingImageIds(null)
+    }
   }
 
   function changeStudy(mode:StudyMode) {
@@ -641,22 +865,23 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
       e.preventDefault();setDragging(false)
       if (!projectToOpen&&!imageToRename) void importBoard(Array.from(e.dataTransfer.files),board.current?.clientToWorld(e.clientX,e.clientY))
     }}>
-    <Board key={projectVersion} ref={board} history={session.history} items={items} positions={positions} deletedImageIds={w.deletedImageIds}
-      pinnedIds={w.pinnedIds} onTogglePin={togglePin} onAnnotate={id=>open(id,'edit','sketch')}
+    <Board key={projectVersion} ref={board} history={session.history} items={items} positions={positions} savedPositions={w.positions} deletedImageIds={w.deletedImageIds}
+      pinnedIds={w.pinnedIds} onTogglePin={togglePin}
       camera={w.camera} annotations={w.annotations}
       metaphorStatus={metaphorStatus} selectedMetaphor={metaphorMode?selectedMetaphorId??null:null} onSelectMetaphor={selectMetaphor}
       promptBlockIds={w.promptBlockIds} onTogglePromptBlock={togglePromptBlock}
       attachments={selected} active={w.active} target={w.target} highlighted={highlight} disabled={!!layer}
       jobs={[...canvasRuns.map((r)=>({
-        id:r.id,label:r.label,status:r.status,rect:r.rect,onOpen:()=>setDetails(r.id),
+        id:r.id,label:r.label,status:r.status,rect:w.positions[r.id]??r.rect,onOpen:()=>setDetails(r.id),
         onDelete:r.status==='failed'||r.status==='uncertain'?()=>deleteRun(r.id):undefined,
       })),...submissions.filter(job=>!deletedRunIds.has(job.id)).map(job=>({...job,
+        rect:w.positions[job.id]??job.rect,
         onOpen:()=>{if(job.error)setError(job.error)},
         onDelete:job.status==='failed'?()=>deleteRun(job.id):undefined,
       }))]}
-      onChange={(p)=>patch(p)} onActive={(active)=>patch({active})} onHighlight={setHighlight}
+      onChange={(p)=>patch(p)} onActive={(active)=>{patch({active});if(active)setMetaphorMode(false)}} onHighlight={setHighlight}
       onToggle={(id)=>selected.includes(id)?remove(id):attachMany([id])} onAttachMany={attachMany} onDetachMany={detachMany}
-      onEdit={(id)=>open(id,'edit')} onRename={showRenameImage} onDelete={deleteSelection} onReview={(id)=>open(id,'review')} onFlatten={(file,point)=>importBoard([file],point,true)}/>
+      onEdit={(id)=>open(id,'edit')} onDelete={deleteSelection} onReview={(id)=>open(id,'review')} onFlatten={(file,point)=>importBoard([file],point,true)}/>
     {items.every((item)=>deletedIds.has(item.id))&&!w.annotations.length&&!canvasRuns.length&&!submissions.length&&<button type="button" className="btn lead empty-import" onClick={()=>files.current?.click()}><Icon name="upload"/>Import images</button>}
     <div className="frame-navigation" inert={!!layer || undefined}>
       <button ref={referencesButton} className="btn" type="button" aria-haspopup="dialog"
@@ -713,6 +938,7 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
         onEdit:update=>{if(selectedMetaphorId)metaphors.edit(selectedMetaphorId,update)},
         onClear:clearMetaphor,
         onSubmit:()=>selectedMetaphorId?void metaphors.explore(selectedMetaphorId):metaphors.submitDraft(),
+        onStop:()=>{if(shownId)void metaphors.stop(shownId)},
         onAdd:()=>{if(shownId)void metaphors.explore(shownId)},
         onRestart:()=>{if(shownId)void metaphors.explore(shownId,true)},
         onDelete:deleteMetaphor,
@@ -720,12 +946,16 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
         onDraft:()=>selectMetaphor(null),onSource:()=>{if(metaphorSource)selectMetaphor(metaphorSource.id)},
         onPrompt:()=>{
           const id=metaphorSelection&&metaphors.useAsPrompt(metaphorSelection)
-          if(id)board.current?.locate(id)
+          if(!id)return
+          setWorkspace(prev=>prev.promptBlockIds?.includes(id)?prev:{...prev,promptBlockIds:[...(prev.promptBlockIds??[]),id]})
+          setMetaphorMode(false)
+          board.current?.locate(id)
+          requestAnimationFrame(()=>frame.current?.querySelector<HTMLElement>('#prompt')?.focus({preventScroll:true}))
         },
       }:undefined}
       assets={assets} attachments={selected} target={w.target} guideMode={w.guideMode}
       studyMode={studyMode} onStudyMode={changeStudy}
-      studyPreviews={studyPreviews} sending={sending} generating={sending||submissions.some(job=>job.status==='pending')||runs.some(run=>run.status==='pending')} sent={sent}
+      studyPreviews={studyPreviews} sending={sending} generating={!!stopIds.length} stopping={!!stoppingImageIds} sent={sent}
       canSend={canSend&&!recoveryUnavailable} missingReferences={missingReferences}
       onStartFresh={recoveryUnavailable&&canSend?()=>void send(true):undefined}
       variation={variation} suggestedVariation={suggestedVariation} isSuggested={!w.variationAxis} pauseStyle={pauseStyle}
@@ -733,9 +963,9 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
       prompt={w.prompt} promptBlocks={promptBlocks} onRemovePromptBlock={removePromptBlock}
       onLocatePromptBlock={id=>board.current?.locate(id)} onReorderPromptBlocks={promptBlockIds=>patch({promptBlockIds})}
       settings={w.settings} styleStore={w.styleStore} parts={parts} checks={rules.filter((r)=>r.check.trim()).map((r)=>r.title)}
-      notice={lengthNotice||notice||undefined} highlighted={highlight} onPrompt={(prompt)=>{setSent(false);patch({prompt})}}
+      notice={lengthNotice||notice||undefined} highlighted={highlight} onPrompt={(prompt)=>{setSentBatch(undefined);patch({prompt})}}
       onSettings={(settings)=>patch({settings})} onStyleStore={(styleStore)=>patch({styleStore})}
-      onSend={()=>void send()} onRemove={remove}
+      onSend={()=>void send()} onStop={()=>void stopImages()} onRemove={remove}
       onHighlight={setHighlight} onReorder={(ids)=>patch({attachments:ids.filter((id)=>id!==w.target)})}
       onImportExamples={(batch)=>session.runAssetImport(()=>upload(batch))} onGuideMode={(guideMode:GuideMode)=>patch({guideMode})}/>
     {layer?.mode==='edit'&&layerImage&&<Edit key={layer.id} asset={layerImage} guides={w.guides[layer.id]??[]} mode={w.guideMode}
@@ -749,11 +979,12 @@ export function App({session,catalogue,focusWorkspace,onBoardSelect,onBoardCreat
       onConfirm={()=>openProject(projectToOpen)} onClose={()=>setProjectToOpen(null)}/>}
     {imageToRename&&<RenameImageDialog name={imageToRename.name} trigger={imageToRename.trigger}
       onSave={(name)=>renameImage(imageToRename.id,name)} onClose={()=>setImageToRename(null)}/>}
-    {details&&<RunDialog key={details} value={details} runs={runs} assets={assets} onOpen={setDetails} onClose={()=>setDetails(null)}
+    {details&&<RunDialog value={details} runs={runs} assets={assets} onClose={()=>setDetails(null)}
       onRetry={(run,confirmed)=>void client.retry(run,confirmed).then((next)=>{
         setBoot((prev)=>({...prev,runs:[...prev.runs.filter((r)=>r.id!==next.id),next]}));setDetails(next.id)
       }).catch((e)=>setError(message(e)))} onReview={(id)=>open(id,'review')}/>}
     {(error||saveError)&&<div className="status-toast" role="alert"><span>{error||saveError}</span><button className="btn icon" aria-label="Dismiss message" onClick={()=>{setError('');session.clearSaveError()}}><Icon name="x"/></button></div>}
+    {!(error||saveError)&&clipboardNotice&&<div className="status-toast status-toast-quiet" role="status"><span>{clipboardNotice.text}</span></div>}
     <Tooltip frame={frame}/>
   </main>
 }

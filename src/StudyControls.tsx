@@ -16,7 +16,7 @@ type Props = {
   onVariation: (axis: VariationAxis | undefined) => void
 }
 
-const modes: {value:StudyMode;label:string}[] = [{value:'illustration',label:'Illustration'}, {value:'composition',label:'B&W thumbnails'}]
+const modes: {value:StudyMode;label:string}[] = [{value:'illustration',label:'Full colour'}, {value:'composition',label:'B&W thumbnails'}]
 const axes: VariationAxis[] = ['composition', 'colour', 'style', 'lighting', 'freeform']
 
 export function StudyControls({mode, onMode, count, hasTarget, regionalEdit,
@@ -27,7 +27,7 @@ export function StudyControls({mode, onMode, count, hasTarget, regionalEdit,
   const needsTarget = mode !== 'illustration' && mode !== 'composition' && !hasTarget
   return <div className="study-controls">
     <div className="srow study-mode">
-      <span className="lbl" id={`${id}-label`}>Study</span>
+      <span className="lbl" id={`${id}-label`}>Output</span>
       <div className="seg" role="radiogroup" aria-labelledby={`${id}-label`} onKeyDown={segmentKeys}>
         {modes.map(option => <button key={option.value} type="button" role="radio"
           aria-checked={option.value === 'composition' ? monochrome : !monochrome}
@@ -35,19 +35,21 @@ export function StudyControls({mode, onMode, count, hasTarget, regionalEdit,
           onClick={() => onMode(option.value)}>{option.label}</button>)}
       </div>
     </div>
-    {!regionalEdit && <div className="srow study-mode">
+    {!regionalEdit && (count > 1 || monochrome) && <div className="srow study-mode">
       <span className="lbl" id={`${id}-vary`}>Vary</span>
       <div className="seg" role="radiogroup" aria-labelledby={`${id}-vary`} onKeyDown={segmentKeys}>
         {axes.map(axis => <button key={axis} type="button" role="radio"
           aria-checked={displayedAxis === axis} tabIndex={displayedAxis === axis ? 0 : -1}
+          data-suggested={!monochrome && axis === suggestedVariation || undefined}
+          data-tip={!monochrome && axis === suggestedVariation ? 'Suggested for this prompt' : undefined}
           disabled={monochrome && axis !== 'composition'}
           onClick={() => { if (mode !== 'illustration' && !monochrome) onMode('illustration'); onVariation(axis) }}>
           {VARIATION_LABELS[axis]}</button>)}
       </div>
     </div>}
-    {!regionalEdit && !monochrome && <div className="study-suggestion">
-      <span>{isSuggested ? `Suggested: ${VARIATION_LABELS[suggestedVariation]}` : `Suggestion: ${VARIATION_LABELS[suggestedVariation]}`}</span>
-      {!isSuggested && <button type="button" className="btn" onClick={() => onVariation(undefined)}>Use suggestion</button>}
+    {!regionalEdit && !monochrome && count > 1 && !isSuggested && <div className="study-suggestion">
+      <span>Suggested: {VARIATION_LABELS[suggestedVariation]}</span>
+      <button type="button" className="btn" onClick={() => onVariation(undefined)}>Use suggestion</button>
     </div>}
     {needsTarget && <p className="study-hint" role="status">Open an image for editing to develop a {mode} study.</p>}
     {mode !== 'illustration' && mode !== 'composition' && hasTarget &&

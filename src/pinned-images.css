@@ -65,3 +65,20 @@
 .pinned-images-empty { margin: 0; padding: 8px; font: 400 14px/22px var(--font); color: var(--muted); }
 @keyframes pinned-images-enter { from { opacity: 0; transform: translateX(12px); } }
 @media (prefers-reduced-motion: reduce) { .pinned-images { animation: none; } }
+
+.image-actions .review-action { gap: 6px }
+.review-status {
+  display: inline-grid; place-items: center; min-width: 16px; height: 16px; padding: 0 4px; margin-left: -1px;
+  border-radius: 8px; font: 600 11px/16px var(--font); font-variant-numeric: tabular-nums;
+  background: var(--hover); color: var(--muted);
+}
+.review-status svg { width: 11px; height: 11px; stroke-width: 2.5 }
+.review-action[data-review=pass] .review-status { background: color-mix(in srgb, var(--pass, #2f7d4f) 14%, transparent); color: var(--pass, #2f7d4f) }
+.review-action[data-review=warn] .review-status,
+.review-action[data-review=unavailable] .review-status { background: color-mix(in srgb, var(--warn, #b7791f) 16%, transparent); color: var(--warn, #b7791f) }
+.review-spinner {
+  width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid currentColor; border-right-color: transparent;
+  animation: review-spin .8s linear infinite;
+}
+@keyframes review-spin { to { transform: rotate(360deg) } }
+@media (prefers-reduced-motion: reduce) { .review-spinner { animation: none } }

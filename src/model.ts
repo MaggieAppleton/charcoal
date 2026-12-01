@@ -39,6 +39,7 @@ export type ReferenceRole = 'composition' | 'colour' | 'lighting' | 'texture' | 
 export type ReferenceDirection = {roles: ReferenceRole[]; use: string; avoid: string}
 export type StudyMode = 'illustration' | 'composition' | 'lighting' | 'colour' | 'texture'
 export type VariationAxis = 'composition' | 'colour' | 'style' | 'lighting' | 'freeform'
+export type ImageBatch = {fingerprint:string; ids:string[]; studyMode?:StudyMode; recoveryOnly?:boolean}
 export type Workspace = {
   inlineReferencesVersion?: 1
   referenceDirections?: Record<string, ReferenceDirection>
@@ -46,8 +47,9 @@ export type Workspace = {
   variationAxis?: VariationAxis
   studyDirections?: string[]
   pinnedIds?: string[]
-  runBriefs?: Record<string, {prompt: string; referenceDirections: Record<string, ReferenceDirection>}>
-  pendingSubmission?: {fingerprint: string; ids: string[]; recoveryOnly?: boolean}
+  runBriefs?: Record<string, {prompt: string; referenceDirections: Record<string, ReferenceDirection>; batchId?: string}>
+  pendingSubmission?: ImageBatch
+  earlierSubmissions?: ImageBatch[]
   prompt: string
   metaphorDraft?: {context: string; briefId?: string; article?: import('./MetaphorCard').ArticleSource}
   promptBlockIds?: string[]
@@ -106,7 +108,7 @@ export type Run = {
     rules: StyleStore['styles'][number]['rules']
   } | null
   rect: Rect
-  status: 'pending' | 'done' | 'failed' | 'uncertain'
+  status: 'pending' | 'done' | 'failed' | 'uncertain' | 'stopped'
   candidates: Candidate[]
   error?: string
   createdAt: string
@@ -125,4 +127,6 @@ export type Boot = {
   demo: boolean
   provider: 'fixture' | 'live' | 'unconfigured'
   sessionKey?: boolean
+  styles?: StyleStore['styles']
+  stylesRevision?: number
 }

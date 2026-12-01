@@ -17,7 +17,7 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve))
 async function setup() {
   let workspace={annotations:[{id:'brief',kind:'note',points:[{x:0,y:0}],metaphor:{kind:'brief',title:'Brief',context:'Only share what is needed.'}}],positions:{}}
   const status={},history=createBoardHistory(),cache=new Map(),requests=[]
-  let providerCalls=0,release,holdCache=false,holdAppend=false,loseResponse=false
+  let providerCalls=0,release,holdCache=false,holdAppend=false,holdResponse=false,holdFlush=false,loseResponse=false
   const append=[options[0],refined,...['Shared vice','Open toolbox','Neighbour’s ladder'].map(title=>({title,scene:`A ${title} beside an open door.`,meaning:title,caveat:''}))]
   const service=createMetaphors({get:(key,fallback)=>cache.get(key)??fallback,set:(key,value)=>cache.set(key,value)},
     {engine:{exploreMetaphors:async input=>{
@@ -31,11 +31,20 @@ async function setup() {
     projectOpening:()=>false,
     setWorkspace:change=>{workspace=change(workspace)},
     snapshot:()=>({workspace,metaphorStatus:status,boot:{runs:[],assets:[]},submissions:[]}),
-    setMetaphorStatus:(id,value)=>{status[id]=value},flush:async()=>{},
-    client:{exploreMetaphors:async input=>{
+    setMetaphorStatus:(id,value)=>{status[id]=value},flush:async()=>{
+      if(holdFlush) {
+        holdFlush=false
+        await new Promise(resolve=>{release=resolve})
+      }
+    },
+    client:{stopMetaphor:async id=>service.stop(id),exploreMetaphors:async input=>{
       requests.push(input)
       const result=await service.explore(input)
       if(input.cacheOnly&&holdCache)await new Promise(resolve=>{release=resolve})
+      if(holdResponse) {
+        holdResponse=false
+        await new Promise(resolve=>{release=resolve})
+      }
       if(loseResponse) {
         loseResponse=false
         throw new Error('Lost response')
@@ -51,13 +60,51 @@ async function setup() {
   return {
     actions,id,requests,mark:()=>workspace.annotations.find(mark=>mark.id===id),
     calls:()=>providerCalls,status:(target=id)=>status[target],release:()=>release(),
-    holdCache:()=>{holdCache=true},holdAppend:()=>{holdAppend=true},loseResponse:()=>{loseResponse=true},
+    holdCache:()=>{holdCache=true},holdAppend:()=>{holdAppend=true},
+    holdResponse:()=>{holdResponse=true},holdFlush:()=>{holdFlush=true},loseResponse:()=>{loseResponse=true},
     marks:()=>workspace.annotations,change:session.setWorkspace,
     delete:ids=>history.record(actions().deleteMarks(ids)),
     undo:()=>replay('undo'),
     redo:()=>replay('redo'),
   }
 }
+
+test('stopping ignores an already queued response and the next append uses a new request',async()=>{
+  const h=await setup()
+  const before=h.marks().slice(1)
+  h.holdResponse()
+  const pending=h.actions().explore('brief')
+  await tick()
+  const requestId=h.requests.at(-1).id
+  await h.actions().stop('brief')
+  assert.equal(h.status('brief').busy,undefined)
+  assert.equal(h.marks()[0].metaphor.request,undefined)
+  h.release()
+  await pending
+  assert.deepEqual(h.marks().slice(1),before)
+  await h.actions().explore('brief')
+  assert.notEqual(h.requests.at(-1).id,requestId)
+  assert.equal(h.marks().length,before.length+2)
+})
+
+test('Stop after applying a refinement leaves its undo receipt recoverable',async()=>{
+  const h=await setup()
+  h.actions().edit(h.id,{feedback:'Simplify the handoff.'})
+  const pending=h.actions().explore(h.id)
+  await tick()
+  h.holdFlush()
+  h.release()
+  await tick()
+  assert.equal(h.mark().metaphor.scene,refined.scene)
+  assert.equal(h.status().busy,true,'the final workspace save is still pending')
+  await h.actions().stop(h.id)
+  h.release()
+  await pending
+  h.undo()
+  await h.actions().explore(h.id)
+  assert.equal(h.mark().metaphor.scene,refined.scene)
+  assert.equal(h.calls(),2,'undo can recover the result from the original request')
+})
 
 for(const finishWhileHidden of [false,true]) {
   test(`refinement survives creation undo/redo with completion ${finishWhileHidden?'before':'after'} redo`,async()=>{

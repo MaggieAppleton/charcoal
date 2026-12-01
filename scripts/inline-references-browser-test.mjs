@@ -178,7 +178,7 @@ try{
   })
   assert.equal(await chip('unavailable').count(),0,'raw pasted text cannot create an orphan token')
   await page.locator('#setBtn').click()
-  await page.getByRole('radio',{name:'Illustration',exact:true}).click()
+  await page.getByRole('radio',{name:'Full colour',exact:true}).click()
   await page.getByRole('radiogroup',{name:'Variations',exact:true}).getByRole('radio',{name:'1',exact:true}).click()
   await page.keyboard.press('Escape')
   await page.getByRole('button',{name:'Send to Sunburst',exact:true}).click()
@@ -231,7 +231,7 @@ try{
   const tile=id=>page.locator(`.tile[data-id="${id}"] .board-tile-hit`)
   const setEditTarget=async id=>{
     await tile(id).click()
-    await page.locator(`.ctx[data-tile="${id}"]`).getByRole('button',{name:'Edit area',exact:true}).click()
+    await page.locator(`.ctx[data-tile="${id}"]`).getByRole('button',{name:'Edit',exact:true}).click()
     await page.getByRole('button',{name:'Done',exact:true}).click()
   }
   await canvas.press('0')

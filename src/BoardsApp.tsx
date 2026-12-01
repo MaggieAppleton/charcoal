@@ -1,7 +1,7 @@
 import {useRef,useState} from 'react'
 import {App} from './App'
 import {createBoardSession,type BoardSession} from './board-session'
-import {boardCatalogue,boardClient,type BoardList} from './client'
+import {boardCatalogue,boardClient,styleLibrary,type BoardList} from './client'
 
 export function BoardsApp({initial,first}:{initial:BoardList;first:BoardSession}) {
   const [{catalogue,session},setCurrent] = useState({catalogue:initial,session:first})
@@ -11,10 +11,13 @@ export function BoardsApp({initial,first}:{initial:BoardList;first:BoardSession}
 
   async function getSession(id:string) {
     let next=sessions.current.get(id)
+    await styleLibrary.flush()
     if (!next) {
       const client=boardClient(id)
       next=createBoardSession(client,await client.boot())
       sessions.current.set(id,next)
+    } else {
+      await next.refreshStyles()
     }
     return next
   }
@@ -32,8 +35,8 @@ export function BoardsApp({initial,first}:{initial:BoardList;first:BoardSession}
     setCurrent((previous)=>({ ...previous,catalogue:{...previous.catalogue,boards:[...previous.catalogue.boards,board]}}))
     await select(board.id)
   }
-  async function rename(name:string) {
-    const {boards}=await boardCatalogue.rename(boardId,name)
+  async function rename(id:string,name:string) {
+    const {boards}=await boardCatalogue.rename(id,name)
     setCurrent((previous)=>({...previous,catalogue:{...previous.catalogue,boards}}))
   }
 
